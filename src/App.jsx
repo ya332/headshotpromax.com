@@ -1,0 +1,319 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+
+const STYLES = [
+  { id: 'corporate', label: 'Corporate', desc: 'Classic, boardroom-ready' },
+  { id: 'creative', label: 'Creative', desc: 'Relaxed, modern, expressive' },
+  { id: 'linkedin', label: 'LinkedIn', desc: 'Clean profile-photo look' },
+  { id: 'executive', label: 'Executive', desc: 'Premium, confident, formal' },
+];
+const BACKGROUNDS = ['studio gray', 'soft white', 'office blur', 'outdoor city', 'warm beige'];
+const OUTFITS = ['business suit', 'blazer and shirt', 'smart casual sweater', 'black turtleneck', 'button-down shirt'];
+
+// Elegant illustrated portrait placeholders (no real people's photos).
+const TILE_GRADIENTS = [
+  ['#dbeafe', '#93c5fd', '#1e3a8a'], ['#fce7f3', '#f9a8d4', '#831843'],
+  ['#dcfce7', '#86efac', '#14532d'], ['#fef3c7', '#fcd34d', '#78350f'],
+  ['#e0e7ff', '#a5b4fc', '#312e81'], ['#ffe4e6', '#fda4af', '#881337'],
+  ['#ccfbf1', '#5eead4', '#134e4a'], ['#f3e8ff', '#d8b4fe', '#581c87'],
+  ['#ffedd5', '#fdba74', '#7c2d12'], ['#e2e8f0', '#94a3b8', '#0f172a'],
+];
+
+function PortraitTile({ i }) {
+  const [bg, mid, dark] = TILE_GRADIENTS[i % TILE_GRADIENTS.length];
+  const skin = ['#f1c27d', '#e0ac69', '#c68642', '#8d5524', '#ffdbac'][i % 5];
+  const hair = ['#2d2d2d', '#5b3a29', '#8a8d93', '#1a1a1a', '#b07d4f'][i % 5];
+  return (
+    <svg viewBox="0 0 100 125" className="tile" aria-hidden="true">
+      <rect width="100" height="125" fill={bg} />
+      <circle cx="50" cy="52" r="34" fill={mid} opacity="0.35" />
+      <path d="M14 125c4-26 18-38 36-38s32 12 36 38z" fill={dark} />
+      <path d="M42 92l8 14 8-14-8-4z" fill="#fff" opacity="0.9" />
+      <circle cx="50" cy="56" r="19" fill={skin} />
+      <path d="M31 54c0-14 8-22 19-22s19 8 19 22c0 2-1 3-2 2-3-8-9-11-17-11s-14 3-17 11c-1 1-2 0-2-2z" fill={hair} />
+      <circle cx="43" cy="57" r="1.8" fill="#222" />
+      <circle cx="57" cy="57" r="1.8" fill="#222" />
+      <path d="M43 66c4 4 10 4 14 0" stroke="#222" strokeWidth="2" fill="none" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function Logo() {
+  return (
+    <span className="logo">
+      <svg viewBox="0 0 100 100" width="30" height="30" aria-hidden="true">
+        <circle cx="50" cy="38" r="22" fill="#0ea5e9" />
+        <path d="M12 92c6-24 20-34 38-34s32 10 38 34z" fill="#1e1b4b" />
+      </svg>
+      HeadshotPro<span className="logo-max">Max</span>
+    </span>
+  );
+}
+
+export default function App() {
+  const params = new URLSearchParams(window.location.search);
+  const [orderId, setOrderId] = useState(params.get('order'));
+  const [health, setHealth] = useState(null);
+  const [files, setFiles] = useState([]);
+  const [email, setEmail] = useState('');
+  const [style, setStyle] = useState('corporate');
+  const [background, setBackground] = useState(BACKGROUNDS[0]);
+  const [outfit, setOutfit] = useState(OUTFITS[0]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const fileInput = useRef(null);
+
+  useEffect(() => {
+    fetch('/api/health').then((r) => r.json()).then(setHealth).catch(() => setHealth({ demoMode: true }));
+  }, []);
+
+  const previews = useMemo(() => files.map((f) => URL.createObjectURL(f)), [files]);
+  useEffect(() => () => previews.forEach((u) => URL.revokeObjectURL(u)), [previews]);
+
+  function onPick(e) {
+    const picked = [...e.target.files].filter((f) => f.type.startsWith('image/'));
+    setError('');
+    setFiles((prev) => [...prev, ...picked].slice(0, 12));
+    e.target.value = '';
+  }
+
+  async function startCheckout() {
+    setError('');
+    if (files.length < 6) return setError('Please upload at least 6 selfies (6–12 works best).');
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return setError('Please enter a valid email for delivery.');
+    setBusy(true);
+    try {
+      const orderRes = await fetch('/api/orders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, style, background, outfit }),
+      });
+      const { order, error: orderError } = await orderRes.json();
+      if (!orderRes.ok) throw new Error(orderError || 'Could not create order.');
+
+      const form = new FormData();
+      files.forEach((f) => form.append('selfies', f));
+      const upRes = await fetch(`/api/orders/${order.id}/uploads`, { method: 'POST', body: form });
+      if (!upRes.ok) throw new Error((await upRes.json()).error || 'Upload failed.');
+
+      const coRes = await fetch(`/api/orders/${order.id}/checkout`, { method: 'POST' });
+      const { url, error: coError } = await coRes.json();
+      if (!coRes.ok || !url) throw new Error(coError || 'Could not start checkout.');
+      window.location.href = url;
+    } catch (err) {
+      setError(err.message);
+      setBusy(false);
+    }
+  }
+
+  if (orderId) return <OrderStatus orderId={orderId} onReset={() => { setOrderId(null); window.history.replaceState({}, '', '/'); }} />;
+
+  return (
+    <div>
+      <header className="nav">
+        <Logo />
+        <nav className="nav-links">
+          <a href="#how">How it works</a>
+          <a href="#styles">Styles</a>
+          <a href="#pricing">Pricing</a>
+          <a href="#faq">FAQ</a>
+        </nav>
+        <a className="btn btn-primary" href="#start">Start now →</a>
+      </header>
+
+      {health?.demoMode && (
+        <div className="demo-banner">
+          Demo mode: backend keys (Supabase / Stripe) aren't configured yet, so checkout is simulated and no payment is taken.
+        </div>
+      )}
+
+      <section className="hero">
+        <div className="hero-grid" aria-hidden="true">
+          {Array.from({ length: 40 }, (_, i) => <PortraitTile key={i} i={i} />)}
+        </div>
+        <div className="hero-card">
+          <h1>Professional headshots without a studio.</h1>
+          <p className="hero-sub">The AI headshot generator for people who'd rather be working.</p>
+          <p>Upload a few selfies from home and get studio-quality headshots for LinkedIn, your company page, or your next big role.</p>
+          <ul className="hero-checks">
+            <li>✓ Ready in about 30 minutes</li>
+            <li>✓ One pack, $20 — no subscription</li>
+            <li>✓ Multiple styles &amp; backgrounds</li>
+          </ul>
+          <div className="hero-ctas">
+            <a className="btn btn-primary btn-lg" href="#start">Start now</a>
+            <a className="btn btn-ghost btn-lg" href="#pricing">See pricing</a>
+          </div>
+        </div>
+      </section>
+
+      <section id="how" className="section">
+        <h2>How it works</h2>
+        <div className="steps">
+          <div className="step"><span>1</span><h3>Upload 6–12 selfies</h3><p>Clear, recent photos of just you. Different angles and expressions help.</p></div>
+          <div className="step"><span>2</span><h3>Pick your look</h3><p>Choose a style, background, and outfit — corporate to creative.</p></div>
+          <div className="step"><span>3</span><h3>Pay $20 once</h3><p>Secure checkout with Stripe. No subscription, no surprise renewals.</p></div>
+          <div className="step"><span>4</span><h3>Download your pack</h3><p>Your headshots appear in your gallery, ready to download in high resolution.</p></div>
+        </div>
+      </section>
+
+      <section id="styles" className="section section-alt">
+        <h2>Styles for every role</h2>
+        <div className="style-cards">
+          {STYLES.map((s, i) => (
+            <button key={s.id} className={`style-card ${style === s.id ? 'selected' : ''}`} onClick={() => setStyle(s.id)}>
+              <PortraitTile i={i * 3} />
+              <strong>{s.label}</strong>
+              <small>{s.desc}</small>
+            </button>
+          ))}
+        </div>
+      </section>
+
+      <section id="start" className="section">
+        <h2>Create your headshots</h2>
+        <div className="builder">
+          <div
+            className="dropzone"
+            onClick={() => fileInput.current?.click()}
+            onDragOver={(e) => e.preventDefault()}
+            onDrop={(e) => { e.preventDefault(); setFiles((p) => [...p, ...[...e.dataTransfer.files].filter((f) => f.type.startsWith('image/'))].slice(0, 12)); }}
+          >
+            <input ref={fileInput} type="file" accept="image/*" multiple hidden onChange={onPick} />
+            <p className="drop-title">Drop your selfies here, or click to browse</p>
+            <p>6–12 photos · JPG, PNG or WebP · just you, face visible, good light</p>
+            <p className={files.length >= 6 ? 'ok' : 'muted'}>{files.length} / 12 uploaded{files.length >= 6 ? ' — ready ✓' : ` — add ${6 - files.length} more`}</p>
+          </div>
+          {previews.length > 0 && (
+            <div className="previews">
+              {previews.map((src, i) => (
+                <div key={i} className="preview">
+                  <img src={src} alt={`Selfie ${i + 1}`} />
+                  <button aria-label="Remove photo" onClick={() => setFiles(files.filter((_, j) => j !== i))}>×</button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="options-grid">
+            <label>Style
+              <select value={style} onChange={(e) => setStyle(e.target.value)}>
+                {STYLES.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
+              </select>
+            </label>
+            <label>Background
+              <select value={background} onChange={(e) => setBackground(e.target.value)}>
+                {BACKGROUNDS.map((b) => <option key={b}>{b}</option>)}
+              </select>
+            </label>
+            <label>Outfit
+              <select value={outfit} onChange={(e) => setOutfit(e.target.value)}>
+                {OUTFITS.map((o) => <option key={o}>{o}</option>)}
+              </select>
+            </label>
+            <label>Email for delivery
+              <input type="email" placeholder="you@example.com" value={email} onChange={(e) => setEmail(e.target.value)} />
+            </label>
+          </div>
+
+          {error && <p className="error">{error}</p>}
+          <button className="btn btn-primary btn-lg btn-block" disabled={busy} onClick={startCheckout}>
+            {busy ? 'Uploading…' : 'Continue to checkout — $20'}
+          </button>
+          <p className="muted center">Your photos are stored privately and only used to generate your headshots.</p>
+        </div>
+      </section>
+
+      <section id="pricing" className="section section-alt">
+        <h2>Simple pricing</h2>
+        <div className="price-card">
+          <p className="price">$20<span> one-time</span></p>
+          <ul>
+            <li>✓ Pack of professional AI headshots</li>
+            <li>✓ Your chosen style, background &amp; outfit</li>
+            <li>✓ High-resolution downloads</li>
+            <li>✓ No subscription, ever</li>
+          </ul>
+          <a className="btn btn-primary btn-lg btn-block" href="#start">Get my headshots</a>
+        </div>
+      </section>
+
+      <section id="faq" className="section">
+        <h2>FAQ</h2>
+        <details><summary>What photos should I upload?</summary><p>6–12 clear, recent selfies of only you, with your face fully visible in good light. Avoid sunglasses, hats, heavy filters, and group photos.</p></details>
+        <details><summary>How long does it take?</summary><p>Typically about 30 minutes after payment. You'll get a gallery link to download your headshots.</p></details>
+        <details><summary>Is it really just $20?</summary><p>Yes — one pack, one payment, no subscription or auto-renewal.</p></details>
+        <details><summary>What happens to my photos?</summary><p>Uploads are stored in a private bucket and used only to generate your headshots. Results are delivered through private, expiring download links.</p></details>
+      </section>
+
+      <footer className="footer">
+        <Logo />
+        <p>© {new Date().getFullYear()} HeadshotProMax.com — Professional headshots, minus the studio.</p>
+      </footer>
+    </div>
+  );
+}
+
+const STATUS_COPY = {
+  created: 'Order created — waiting for your photos.',
+  uploaded: 'Photos received — waiting for checkout.',
+  checkout_started: 'Checkout started — complete payment to begin.',
+  paid: 'Payment confirmed — your headshots are next in line.',
+  queued_for_generation: 'Payment confirmed. Your order is queued for generation.',
+  generating: 'Generating your headshots… this usually takes a few minutes.',
+  ready: 'Your headshots are ready!',
+  failed: 'Something went wrong during generation. Contact support and we will make it right.',
+};
+
+function OrderStatus({ orderId, onReset }) {
+  const [data, setData] = useState(null);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    let stop = false;
+    async function poll() {
+      try {
+        const res = await fetch(`/api/orders/${orderId}`);
+        const json = await res.json();
+        if (!res.ok) throw new Error(json.error || 'Order not found.');
+        if (!stop) setData(json);
+        if (!stop && !['ready', 'failed'].includes(json.order.status)) setTimeout(poll, 5000);
+      } catch (err) {
+        if (!stop) setError(err.message);
+      }
+    }
+    poll();
+    return () => { stop = true; };
+  }, [orderId]);
+
+  const status = data?.order?.status;
+  return (
+    <div className="status-page">
+      <header className="nav"><Logo /><button className="btn btn-ghost" onClick={onReset}>New order</button></header>
+      <main className="status-card">
+        <h1>{status === 'ready' ? '🎉 Your headshots are ready' : 'Your headshots are on the way'}</h1>
+        {error && <p className="error">{error}</p>}
+        {!data && !error && <p>Loading your order…</p>}
+        {data && (
+          <>
+            <p className="status-line">{STATUS_COPY[status] || status}</p>
+            <p className="muted">Order for {data.order.email} · {data.order.style} · {data.order.background} · {data.order.outfit}</p>
+            {status === 'queued_for_generation' && !data.generationConfigured && (
+              <p className="demo-note">Generation provider isn't connected yet on this deployment, so your order is safely queued. Once the provider key is added, generation starts from this queue.</p>
+            )}
+            {['generating', 'paid', 'queued_for_generation'].includes(status) && <div className="spinner" aria-label="Working" />}
+            {data.results?.length > 0 && (
+              <div className="gallery">
+                {data.results.map((r, i) => (
+                  <figure key={r.path}>
+                    <img src={r.url} alt={`Generated headshot ${i + 1}`} />
+                    <a className="btn btn-primary" href={r.url} download={`headshot-${i + 1}.png`}>Download</a>
+                  </figure>
+                ))}
+              </div>
+            )}
+          </>
+        )}
+      </main>
+    </div>
+  );
+}

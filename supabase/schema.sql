@@ -1,0 +1,84 @@
+-- HeadshotProMax Supabase schema
+-- Run in Supabase Dashboard -> SQL Editor -> New query -> paste -> Run.
+-- Then create two PRIVATE storage buckets (Storage -> New bucket, Public = OFF):
+--   selfies   (uploaded user photos)
+--   results   (generated headshots)
+-- The Express server uses the service-role key, which bypasses RLS.
+-- RLS below protects data from the anon/authenticated keys.
+
+create extension if not exists pgcrypto;
+
+-- Order lifecycle: created -> uploaded -> checkout_started -> paid
+--   -> queued_for_generation -> generating -> ready | failed
+create table if not exists public.orders (
+  id uuid primary key default gen_random_uuid(),
+  email text not null,
+  user_id uuid references auth.users (id) on delete set null,
+  style text not null default 'corporate',
+  background text not null default 'studio gray',
+  outfit text not null default 'business suit',
+  status text not null default 'created'
+    check (status in ('created','uploaded','checkout_started','paid',
+                      'queued_for_generation','generating','ready','failed')),
+  amount_cents integer not null default 2000,
+  stripe_session_id text,
+  provider_prediction_id text,
+  upload_paths text[] default '{}',
+  result_paths text[] default '{}',
+  error text,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists public.uploads (
+  id uuid primary key default gen_random_uuid(),
+  order_id uuid not null references public.orders (id) on delete cascade,
+  storage_path text not null,          -- path inside private 'selfies' bucket
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.results (
+  id uuid primary key default gen_random_uuid(),
+  order_id uuid not null references public.orders (id) on delete cascade,
+  storage_path text not null,          -- path inside private 'results' bucket
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.profiles (
+  id uuid primary key references auth.users (id) on delete cascade,
+  email text,
+  display_name text,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists orders_email_idx on public.orders (email);
+create index if not exists orders_status_idx on public.orders (status);
+create index if not exists uploads_order_idx on public.uploads (order_id);
+create index if not exists results_order_idx on public.results (order_id);
+
+-- Row Level Security: no public access. The server (service role) does everything.
+-- Authenticated users may read only their own orders/profile if you add login later.
+alter table public.orders enable row level security;
+alter table public.uploads enable row level security;
+alter table public.results enable row level security;
+alter table public.profiles enable row level security;
+
+drop policy if exists "users read own orders" on public.orders;
+create policy "users read own orders" on public.orders
+  for select to authenticated using (auth.uid() = user_id);
+
+drop policy if exists "users read own profile" on public.profiles;
+create policy "users read own profile" on public.profiles
+  for select to authenticated using (auth.uid() = id);
+
+drop policy if exists "users update own profile" on public.profiles;
+create policy "users update own profile" on public.profiles
+  for update to authenticated using (auth.uid() = id);
+
+-- Storage buckets (private). Safe to re-run.
+insert into storage.buckets (id, name, public)
+values ('selfies', 'selfies', false), ('results', 'results', false)
+on conflict (id) do update set public = false;
+
+-- No storage policies for anon/authenticated: only the service role (server)
+-- reads/writes, and it hands out short-lived signed URLs for downloads.
