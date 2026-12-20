@@ -105,6 +105,7 @@ export default function App() {
     }
   }
 
+  if (window.location.pathname === '/privacy' || window.location.pathname === '/terms') return <LegalPage kind={window.location.pathname.slice(1)} />;
   if (orderId) return <OrderStatus orderId={orderId} onReset={() => { setOrderId(null); window.history.replaceState({}, '', '/'); }} />;
 
   return (
@@ -248,6 +249,8 @@ export default function App() {
       <footer className="footer">
         <Logo />
         <p>© {new Date().getFullYear()} HeadshotProMax.com — Professional headshots, minus the studio.</p>
+        <p><a href="/privacy">Privacy</a> · <a href="/terms">Terms</a></p>
+        <p className="muted">AI-generated images may not be a perfect likeness. Keep your order link private — it is your access key to your gallery.</p>
       </footer>
     </div>
   );
@@ -301,6 +304,7 @@ function OrderStatus({ orderId, onReset }) {
               <p className="demo-note">Generation provider isn't connected yet on this deployment, so your order is safely queued. Once the provider key is added, generation starts from this queue.</p>
             )}
             {['generating', 'paid', 'queued_for_generation'].includes(status) && <div className="spinner" aria-label="Working" />}
+            {status === 'failed' && <button className="btn btn-primary" onClick={async()=>{await fetch(`/api/orders/${orderId}/retry`,{method:'POST'});window.location.reload();}}>Retry generation</button>}
             {data.results?.length > 0 && (
               <div className="gallery">
                 {data.results.map((r, i) => (
@@ -315,5 +319,22 @@ function OrderStatus({ orderId, onReset }) {
         )}
       </main>
     </div>
+  );
+}
+
+function LegalPage({ kind }) {
+  const privacy = kind === 'privacy';
+  return (
+    <div className="status-page"><header className="nav"><Logo /><a className="btn btn-ghost" href="/">Home</a></header>
+    <main className="status-card">
+      <h1>{privacy ? 'Privacy Policy' : 'Terms of Service'}</h1>
+      {privacy ? <>
+        <p>We collect your email and the selfies you upload only to create and deliver your headshots. Photos are stored in a private bucket, sent to our AI generation provider (Replicate) to produce your pack, and results are delivered through private, expiring links. Payment is processed by Stripe; we never see your card number.</p>
+        <p>We do not sell your photos or use them to train models. To request deletion of your photos and results, contact support with your order link. Keep that link private — anyone with it can view your gallery.</p>
+      </> : <>
+        <p>HeadshotProMax provides a pack of AI-generated headshots for a one-time $20 payment. No subscription. AI results vary and may not be a perfect likeness; if generation fails entirely, contact support for a retry or refund.</p>
+        <p>Only upload photos of yourself, or photos you have permission to use. You receive a license to use your generated headshots for personal and professional purposes.</p>
+      </>}
+    </main></div>
   );
 }

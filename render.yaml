@@ -2,22 +2,25 @@ services:
   - type: web
     name: headshotpromax
     runtime: node
-    plan: starter
-    buildCommand: npm install && npm run build
+    plan: free
+    buildCommand: npm install --include=dev && npm run build
     startCommand: npm start
     healthCheckPath: /api/health
     envVars:
       - key: NODE_VERSION
         value: "20"
+      # Switch to https://headshotpromax.com once the custom domain is live.
       - key: APP_URL
-        value: https://headshotpromax.com
+        value: https://headshotpromax.onrender.com
       - key: PRICE_CENTS
         value: "2000"
+      - key: PACK_SIZE
+        value: "8"
+      - key: REPLICATE_MODEL
+        value: flux-kontext-apps/professional-headshot
       - key: SUPABASE_URL
         sync: false
       - key: SUPABASE_SERVICE_ROLE_KEY
-        sync: false
-      - key: SUPABASE_ANON_KEY
         sync: false
       - key: STRIPE_SECRET_KEY
         sync: false
@@ -25,5 +28,7 @@ services:
         sync: false
       - key: REPLICATE_API_TOKEN
         sync: false
-      - key: REPLICATE_MODEL_VERSION
+      - key: RESEND_API_KEY
+        sync: false
+      - key: EMAIL_FROM
         sync: false

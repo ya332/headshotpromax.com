@@ -58,9 +58,9 @@ npm run dev            # Vite on :5173, proxies /api to :3001
    - Health check path: `/api/health`
 3. Set environment variables (from `.env.example`):
    `APP_URL=https://headshotpromax.com`, `SUPABASE_URL`,
-   `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_ANON_KEY`, `STRIPE_SECRET_KEY`,
-   `STRIPE_WEBHOOK_SECRET`, `PRICE_CENTS=2000`,
-   `REPLICATE_API_TOKEN`, `REPLICATE_MODEL_VERSION`.
+   `SUPABASE_SERVICE_ROLE_KEY`, `STRIPE_SECRET_KEY`,
+   `STRIPE_WEBHOOK_SECRET`, `PRICE_CENTS=2000`, `REPLICATE_API_TOKEN`.
+   (`REPLICATE_MODEL` and `PACK_SIZE` default to the values in `render.yaml`.)
 4. Deploy. `GET /api/health` should report `supabase: true, stripe: true`.
 
 ## 4. Custom domain headshotpromax.com
@@ -75,20 +75,21 @@ npm run dev            # Vite on :5173, proxies /api to :3001
 
 ## 5. AI generation (Replicate)
 
-Until this is set, paid orders sit in `queued_for_generation` — safe, visible in
-the `orders` table, nothing lost.
+Model: `flux-kontext-apps/professional-headshot` (FLUX Kontext app built for
+professional headshots). It takes one selfie per run
+(`input_image`, `background`, `aspect_ratio`), so the server creates
+`PACK_SIZE` (default 8) predictions across the customer's selfies and
+background variations, starting with the background they picked.
+At roughly $0.04/image that is about $0.32 of generation cost per $20 order.
 
-1. Create a Replicate account, copy your API token → `REPLICATE_API_TOKEN`.
-2. Pick a face-preserving portrait/headshot model (e.g. a Flux-based portrait or
-   face-swap/instant-ID style model) and copy its **version hash** →
-   `REPLICATE_MODEL_VERSION`.
-3. Check that model's input schema: `server/index.js` sends
-   `{ prompt, image, num_outputs }`. Adjust the input keys in
-   `triggerGeneration()` if your model names them differently
-   (e.g. `input_image`, `face_image`).
-4. Flow: Stripe webhook → order `paid` → prediction created → status page polls
-   `GET /api/orders/:id` → on success, images are copied into the private
-   `results` bucket → customer downloads via signed URLs.
+1. Create a Replicate account, copy your API token -> `REPLICATE_API_TOKEN`
+   in Render. That is the only generation key needed.
+2. Flow: Stripe webhook -> order `paid` -> 8 predictions created -> status
+   page polls `GET /api/orders/:id` -> finished images are copied into the
+   private `results` bucket -> customer downloads via signed URLs.
+   Partial failures still deliver the successful images.
+3. Until the token is set, paid orders sit in `queued_for_generation` —
+   safe, visible in the `orders` table, nothing lost.
 
 ## API
 
@@ -103,8 +104,14 @@ the `orders` table, nothing lost.
 
 ## Notes / next steps
 
-- Order status page is reachable by order UUID link (`/?order=<id>`); add
-  Supabase Auth login + email delivery (Resend) before scaling ads.
-- Add a privacy policy / terms page and a photo-deletion job (e.g. delete
-  selfies 30 days after delivery) — customers are uploading face photos.
-- Consider emailing the gallery link from the webhook once generation finishes.
+- Order status page is reachable by order UUID link (`/?order=<id>`); the UUID
+  is the access key, email is masked in the API, and uploads lock after payment.
+  Add Supabase Auth login before scaling ads.
+- Optional email delivery: set `RESEND_API_KEY` + `EMAIL_FROM` (verified domain
+  in Resend) and the gallery link is emailed when generation finishes.
+- Privacy/terms pages live at `/privacy` and `/terms`. Still add a
+  photo-deletion job (e.g. delete selfies 30 days after delivery).
+- Rate limiting is in-memory per IP (single instance); move to Redis if scaled.
+- Stripe webhook URL must match the deployed domain: use
+  `https://headshotpromax.onrender.com/api/stripe/webhook` until the custom
+  domain is live, then switch both webhook and `APP_URL`.
