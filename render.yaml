@@ -37,5 +37,3 @@ services:
         sync: false
       - key: EMAIL_FROM
         sync: false
-      - key: PROMO_CODE
-        sync: false

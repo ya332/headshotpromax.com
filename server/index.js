@@ -55,15 +55,6 @@ function rateLimit(max, windowMs) {
   };
 }
 const maskEmail = (e='') => { const [u,d]=e.split('@'); return d ? `${u.slice(0,2)}***@${d}` : '***'; };
-// Promo free checkout: enabled only when PROMO_CODE is set in env.
-// Constant-time compare; the code is never logged or stored.
-function isPromoCode(code) {
-  const expected = process.env.PROMO_CODE;
-  if (!expected || typeof code !== 'string' || !code) return false;
-  const a = crypto.createHash('sha256').update(code).digest();
-  const b = crypto.createHash('sha256').update(expected).digest();
-  return crypto.timingSafeEqual(a, b);
-}
 // ---------- Auth (Supabase JWT) + generation logs ----------
 async function getAuthUser(req) {
   const header = req.headers.authorization || '';
@@ -79,6 +70,11 @@ async function getAuthUser(req) {
 async function optionalAuth(req, res, next) {
   req.user = await getAuthUser(req).catch(() => null);
   next();
+}
+async function requireAuth(req, res, next) {
+  const user = await getAuthUser(req);
+  if (!user?.email) return res.status(401).json({ error: 'Please log in to create your headshots.' });
+  req.user = user; next();
 }
 async function requireAdmin(req, res, next) {
   const header = req.headers.authorization || '';
@@ -122,9 +118,19 @@ async function sendReadyEmail(order) {
 
 async function saveOrder(order) {
   if (!supabase) { demoOrders.set(order.id, order); return order; }
-  const { data, error } = await supabase.from('orders').upsert(order).select().single();
-  if (error) throw error;
-  return data;
+  let payload = { ...order };
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const { data, error } = await supabase.from('orders').upsert(payload).select().single();
+    if (!error) return data;
+    console.error('[orders] save failed:', error.code || '', error.message, error.details || '', error.hint || '');
+    // Resilient to schema drift: drop the offending column and retry so
+    // order creation never breaks (e.g. user_id missing on an old table).
+    const m = /column '?([a-z_]+)'?|Could not find the '([a-z_]+)' column/i.exec(error.message || '');
+    const col = m && (m[1] || m[2]);
+    if (col && col in payload && col !== 'id') { delete payload[col]; continue; }
+    throw error;
+  }
+  throw new Error('Could not save order after schema-drift retries.');
 }
 
 async function getOrder(id) {
@@ -286,10 +292,10 @@ app.get('/api/health', (req, res) => {
   });
 });
 
-app.post('/api/orders', rateLimit(10, 60_000), optionalAuth, async (req, res) => {
+app.post('/api/orders', rateLimit(10, 60_000), requireAuth, async (req, res) => {
   const { style = 'corporate', background = 'studio gray', outfit = 'business suit' } = req.body || {};
   // Logged-in orders are linked to the account and use the account email.
-  const email = req.user?.email || req.body?.email;
+  const email = req.user.email; // account email only; no email field in UI
   if (!email || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     return res.status(400).json({ error: 'A valid email is required.' });
   }
@@ -313,7 +319,7 @@ app.post('/api/orders', rateLimit(10, 60_000), optionalAuth, async (req, res) =>
     await logEvent(order.id, 'order_created', `${email} ${style}/${background}/${outfit}${req.user ? ' (logged in)' : ''}`);
     res.status(201).json({ order: { ...order, email: maskEmail(order.email) } });
   } catch (err) {
-    console.error(err);
+    console.error('[orders] create failed:', err.code || '', err.message, err.details || '', err.hint || '');
     res.status(500).json({ error: 'Could not create order.' });
   }
 });
@@ -362,7 +368,7 @@ app.post('/api/orders/:id/uploads', rateLimit(10, 60_000), upload.array('selfies
   }
 });
 
-app.post('/api/orders/:id/checkout', rateLimit(5, 60_000), async (req, res) => {
+app.post('/api/orders/:id/checkout', rateLimit(5, 60_000), optionalAuth, async (req, res) => {
   const order = await getOrder(req.params.id);
   if (!order) return res.status(404).json({ error: 'Order not found.' });
   if (!order.upload_paths || order.upload_paths.length < 3) {
@@ -371,22 +377,20 @@ app.post('/api/orders/:id/checkout', rateLimit(5, 60_000), async (req, res) => {
   if (['paid', 'generating', 'ready'].includes(order.status)) {
     return res.status(409).json({ error: 'This order has already been paid.' });
   }
-  const promoCode = req.body?.promoCode;
-  if (promoCode != null && promoCode !== '') {
-    if (!isPromoCode(promoCode)) return res.status(403).json({ error: 'Invalid promo code.' });
-    // Skip Stripe: mark paid/promo (stripe_session_id marker enables retry/poll), generate free.
+  const isAdmin = (req.user?.email || '').trim().toLowerCase() === ADMIN_EMAIL;
+  if (isAdmin) {
+    // Admin free: skip Stripe, mark paid/admin, generate free.
     try {
-      await logEvent(order.id, 'promo_checkout', 'Promo code accepted, free generation');
-      const paid = await updateOrder(order.id, { status: 'paid', amount_cents: 0, stripe_session_id: 'promo' });
-      // Fire generation without blocking the redirect; status page polls.
+      await logEvent(order.id, 'admin_checkout', 'Admin account, free generation');
+      const paid = await updateOrder(order.id, { status: 'paid', amount_cents: 0, stripe_session_id: 'admin' });
       triggerGeneration(paid).catch(async (err) => {
-        console.error('[promo] generation trigger failed', err);
+        console.error('[admin] generation trigger failed', err);
         await updateOrder(order.id, { status: 'queued_for_generation', error: String(err.message || err) }).catch(() => {});
       });
-      return res.json({ url: `${APP_URL}/?order=${order.id}&promo=1`, promo: true });
+      return res.json({ url: `${APP_URL}/?order=${order.id}&admin=1`, admin: true });
     } catch (err) {
-      console.error('[promo] checkout failed', err);
-      return res.status(500).json({ error: 'Could not start promo checkout.' });
+      console.error('[admin] checkout failed', err);
+      return res.status(500).json({ error: 'Could not start checkout.' });
     }
   }
   if (!stripe) {
@@ -465,6 +469,41 @@ app.get('/api/orders/:id', rateLimit(120, 60_000), async (req, res) => {
   });
 });
 
+// ---------- My creations (own orders only) ----------
+app.get('/api/my/orders', rateLimit(60, 60_000), requireAuth, async (req, res) => {
+  try {
+    let orders = [];
+    if (supabase) {
+      const { data, error } = await supabase.from('orders').select('*')
+        .or(`user_id.eq.${req.user.id},email.eq.${req.user.email}`)
+        .order('created_at', { ascending: false }).limit(100);
+      if (error) throw error;
+      orders = data || [];
+    } else {
+      orders = [...demoOrders.values()].filter((o) => o.user_id === req.user.id || o.email === req.user.email)
+        .sort((a,b)=>String(b.created_at).localeCompare(String(a.created_at)));
+    }
+    const out = [];
+    for (const o of orders) {
+      let results = [];
+      if (supabase && o.result_paths?.length) {
+        for (const path of o.result_paths) {
+          const { data } = await supabase.storage.from('results').createSignedUrl(path, 3600);
+          if (data?.signedUrl) results.push({ path, url: data.signedUrl });
+        }
+      }
+      out.push({ id: o.id, email: o.email, status: o.status, style: o.style,
+        background: o.background, outfit: o.outfit, amount_cents: o.amount_cents,
+        uploads: o.upload_paths?.length || 0, results,
+        created_at: o.created_at, updated_at: o.updated_at });
+    }
+    res.json({ orders: out });
+  } catch (err) {
+    console.error('[my/orders]', err.code || '', err.message);
+    res.status(500).json({ error: 'Could not load your creations.' });
+  }
+});
+
 // ---------- Admin logs (admin email only, enforced above) ----------
 app.get('/api/admin/logs', rateLimit(30, 60_000), requireAdmin, async (req, res) => {
   try {
@@ -487,7 +526,7 @@ app.get('/api/admin/logs', rateLimit(30, 60_000), requireAdmin, async (req, res)
         id: o.id, email: o.email, user_id: o.user_id || null, status: o.status,
         style: o.style, background: o.background, outfit: o.outfit,
         amount_cents: o.amount_cents,
-        promo: o.stripe_session_id === 'promo',
+        admin: o.stripe_session_id === 'admin',
         paid: ['paid','generating','ready','queued_for_generation'].includes(o.status) && Boolean(o.stripe_session_id),
         uploads: o.upload_paths?.length || 0, results: o.result_paths?.length || 0,
         error: o.error || null, created_at: o.created_at, updated_at: o.updated_at,

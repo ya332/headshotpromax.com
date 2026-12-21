@@ -30,6 +30,18 @@ create table if not exists public.orders (
   updated_at timestamptz not null default now()
 );
 
+-- Schema-drift fixes for tables created before these columns existed
+-- (create-table-if-not-exists does not add columns). Safe to re-run.
+alter table public.orders add column if not exists user_id uuid references auth.users (id) on delete set null;
+alter table public.orders add column if not exists stripe_session_id text;
+alter table public.orders add column if not exists provider_prediction_id text;
+alter table public.orders add column if not exists upload_paths text[] default '{}';
+alter table public.orders add column if not exists result_paths text[] default '{}';
+alter table public.orders add column if not exists error text;
+alter table public.orders add column if not exists amount_cents integer not null default 2000;
+alter table public.orders add column if not exists created_at timestamptz not null default now();
+alter table public.orders add column if not exists updated_at timestamptz not null default now();
+
 create table if not exists public.uploads (
   id uuid primary key default gen_random_uuid(),
   order_id uuid not null references public.orders (id) on delete cascade,

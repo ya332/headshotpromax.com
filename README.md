@@ -100,27 +100,26 @@ no paid fallback provider.
 |---|---|---|
 | GET | `/api/health` | Config status |
 | GET | `/api/config` | Public frontend config (Supabase URL + anon key) |
-| POST | `/api/orders` | Create order `{email, style, background, outfit}` |
+| POST | `/api/orders` | Create order `{style, background, outfit}` (login required; account email used) |
 | POST | `/api/orders/:id/uploads` | Multipart `selfies` (3–12 images) → private bucket |
-| POST | `/api/orders/:id/checkout` | Stripe Checkout session ($20) → `{url}`; `{promoCode}` skips Stripe if it matches `PROMO_CODE` |
+| POST | `/api/orders/:id/checkout` | Stripe Checkout session ($20) → `{url}`; admin account skips Stripe (free) |
+| GET | `/api/my/orders` | Logged-in user's own orders + signed result URLs |
 | POST | `/api/stripe/webhook` | Marks paid, triggers generation |
 | GET | `/api/orders/:id` | Status + signed result URLs when ready |
 | GET | `/api/admin/logs` | Admin-only (Bearer JWT, admin email) orders + generation events |
 
-## Promo free headshots
+## Admin free headshots
 
-Set `PROMO_CODE` in Render (long random value; never commit it) to
-enable the optional "Promo code" field at checkout. A matching code skips
-Stripe, marks the order paid/promo ($0), and triggers generation. Wrong
-codes are rejected; when the env var is unset, promo checkout is disabled.
+The admin account (hardcoded server-side) checks out free: Stripe is
+skipped and generation runs at $0. Everyone else pays via Stripe.
+Ordering requires login; creations are saved under My creations (`/my`).
 
 ## Auth + admin logs
 
 Email/password sign up + login at `/login` (Supabase Auth, session persisted).
 Set `SUPABASE_URL` + `SUPABASE_ANON_KEY` in Render (Supabase Settings ->
 API -> anon public key). The frontend fetches them at runtime from
-`/api/config`, so no rebuild is needed when they change. Guest ordering
-works without an account. Supabase may require email confirmation on sign
+`/api/config`, so no rebuild is needed when they change. Ordering requires login. Supabase may require email confirmation on sign
 up (Authentication -> Providers -> Email to change).
 
 Orders created while logged in are linked to the account (`user_id`) and use

@@ -79,17 +79,13 @@ export default function App() {
   const params = new URLSearchParams(window.location.search);
   const [orderId, setOrderId] = useState(params.get('order'));
   const [files, setFiles] = useState([]);
-  const [email, setEmail] = useState('');
   const [style, setStyle] = useState('corporate');
   const [background, setBackground] = useState(BACKGROUNDS[0]);
   const [outfit, setOutfit] = useState(OUTFITS[0]);
-  const [promoCode, setPromoCode] = useState('');
   const { session, user, supabase } = useAuth();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const fileInput = useRef(null);
-
-  useEffect(() => { if (user?.email) setEmail(user.email); }, [user?.email]);
 
   const previews = useMemo(() => files.map((f) => URL.createObjectURL(f)), [files]);
   useEffect(() => () => previews.forEach((u) => URL.revokeObjectURL(u)), [previews]);
@@ -104,13 +100,13 @@ export default function App() {
   async function startCheckout() {
     setError('');
     if (files.length < 3) return setError('Please upload at least 3 selfies (3–12 works best).');
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return setError('Please enter a valid email for delivery.');
+    if (!user) { window.location.href = '/login?next=/#start'; return; }
     setBusy(true);
     try {
       const orderRes = await fetch('/api/orders', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...(await authHeaders(session)) },
-        body: JSON.stringify({ email, style, background, outfit }),
+        body: JSON.stringify({ style, background, outfit }),
       });
       const { order, error: orderError } = await orderRes.json();
       if (!orderRes.ok) throw new Error(orderError || 'Could not create order.');
@@ -120,7 +116,7 @@ export default function App() {
       const upRes = await fetch(`/api/orders/${order.id}/uploads`, { method: 'POST', body: form });
       if (!upRes.ok) throw new Error((await upRes.json()).error || 'Upload failed.');
 
-      const coRes = await fetch(`/api/orders/${order.id}/checkout`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(promoCode.trim() ? { promoCode: promoCode.trim() } : {}) });
+      const coRes = await fetch(`/api/orders/${order.id}/checkout`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(await authHeaders(session)) }, body: '{}' });
       const { url, error: coError } = await coRes.json();
       if (!coRes.ok || !url) throw new Error(coError || 'Could not start checkout.');
       window.location.href = url;
@@ -133,6 +129,7 @@ export default function App() {
   if (window.location.pathname === '/privacy' || window.location.pathname === '/terms') return <LegalPage kind={window.location.pathname.slice(1)} />;
   if (window.location.pathname === '/login') return <AuthPage />;
   if (window.location.pathname === '/admin') return <AdminPage />;
+  if (window.location.pathname === '/my') return <MyCreationsPage />;
   if (orderId) return <OrderStatus orderId={orderId} onReset={() => { setOrderId(null); window.history.replaceState({}, '', '/'); }} />;
 
   return (
@@ -147,6 +144,7 @@ export default function App() {
         </nav>
         <div className="nav-auth">
           {user ? <>
+            <a className="btn btn-ghost" href="/my">My creations</a>
             <span className="nav-email">{user.email}</span>
             <button className="btn btn-ghost" onClick={async () => { await supabase.auth.signOut(); window.location.reload(); }}>Log out</button>
           </> : <>
@@ -242,17 +240,12 @@ export default function App() {
                 {OUTFITS.map((o) => <option key={o}>{o}</option>)}
               </select>
             </label>
-            <label>Email for delivery
-              <input type="email" placeholder="you@example.com" value={email} onChange={(e) => setEmail(e.target.value)} />
-            </label>
-            <label>Promo code (optional)
-              <input type="password" autoComplete="off" placeholder="Leave blank unless you have one" value={promoCode} onChange={(e) => setPromoCode(e.target.value)} />
-            </label>
           </div>
 
+          {!user && <p className="notice-note">Log in to create your headshots — your creations are saved to your account. <a className="link" href="/login?next=/#start">Log in</a> · <a className="link" href="/login?mode=signup">Create account</a></p>}
           {error && <p className="error">{error}</p>}
           <button className="btn btn-primary btn-lg btn-block" disabled={busy} onClick={startCheckout}>
-            {busy ? 'Uploading…' : 'Continue to checkout — $20'}
+            {busy ? 'Uploading…' : user ? 'Continue to checkout — $20' : 'Log in to continue'}
           </button>
           <p className="muted center">Your photos are stored privately and only used to generate your headshots.</p>
         </div>
@@ -373,7 +366,6 @@ function LegalPage({ kind }) {
 function AuthPage() {
   const params = new URLSearchParams(window.location.search);
   const [mode, setMode] = useState(params.get('mode') === 'signup' ? 'signup' : 'login');
-  const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -410,7 +402,8 @@ function AuthPage() {
           <form className="auth-form" onSubmit={submit}>
             <label>Email<input type="email" required autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} /></label>
             <label>Password<input type="password" required minLength={6} autoComplete={mode === 'signup' ? 'new-password' : 'current-password'} value={password} onChange={(e) => setPassword(e.target.value)} /></label>
-            {error && <p className="error">{error}</p>}
+            {!user && <p className="notice-note">Log in to create your headshots — your creations are saved to your account. <a className="link" href="/login?next=/#start">Log in</a> · <a className="link" href="/login?mode=signup">Create account</a></p>}
+          {error && <p className="error">{error}</p>}
             {notice && <p className="notice-note">{notice}</p>}
             <button className="btn btn-primary btn-lg btn-block" disabled={busy}>{busy ? 'Working…' : mode === 'signup' ? 'Sign up' : 'Log in'}</button>
           </form>
@@ -421,6 +414,67 @@ function AuthPage() {
             ? <>Already have an account? <a className="link" href="/login">Log in</a></>
             : <>New here? <a className="link" href="/login?mode=signup">Create an account</a></>}
         </p>
+      </main>
+    </div>
+  );
+}
+
+
+function MyCreationsPage() {
+  const { session, user, authLoading, authError } = useAuth();
+  const [orders, setOrders] = useState(null);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    if (!session) return;
+    (async () => {
+      try {
+        const res = await fetch('/api/my/orders', { headers: await authHeaders(session) });
+        const json = await res.json();
+        if (!res.ok) throw new Error(json.error || 'Could not load your creations.');
+        setOrders(json.orders);
+      } catch (err) { setError(err.message); }
+    })();
+  }, [session?.access_token]);
+  return (
+    <div className="status-page">
+      <header className="nav"><Logo />
+        <div className="nav-auth">
+          {user && <span className="nav-email">{user.email}</span>}
+          <a className="btn btn-ghost" href="/">Home</a>
+          <a className="btn btn-primary" href="/#start">New headshots</a>
+        </div>
+      </header>
+      <main className="admin-card">
+        <h1>My creations</h1>
+        {authLoading && <p>Loading…</p>}
+        {!authLoading && authError && !user && <p className="notice-note">Login unavailable, try again.</p>}
+        {!authLoading && !authError && !user && (
+          <><p>Log in to see your creations.</p>
+          <a className="btn btn-primary btn-lg" href="/login?next=/my">Log in</a></>
+        )}
+        {user && error && <p className="error">{error}</p>}
+        {user && !error && orders === null && <p>Loading your creations…</p>}
+        {user && orders?.length === 0 && (
+          <><p>No creations yet.</p><a className="btn btn-primary btn-lg" href="/#start">Create my headshots</a></>
+        )}
+        {orders?.map((o) => (
+          <section key={o.id} className="creation-card">
+            <p><span className={`badge badge-${o.status}`}>{o.status}</span>{' '}
+              <strong>{o.style}</strong> · {o.background} · {o.outfit}<br />
+              <span className="muted">{new Date(o.created_at).toLocaleString()} · {o.email}</span></p>
+            {o.results?.length > 0 ? (
+              <div className="gallery">
+                {o.results.map((r, i) => (
+                  <figure key={r.path}>
+                    <img src={r.url} alt={`Generated headshot ${i + 1}`} />
+                    <a className="btn btn-primary" href={r.url} download={`headshot-${i + 1}.png`}>Download</a>
+                  </figure>
+                ))}
+              </div>
+            ) : <p className="muted">{STATUS_COPY[o.status] || o.status}</p>}
+            <p><a className="link" href={`/?order=${o.id}`}>Open status page →</a></p>
+          </section>
+        ))}
       </main>
     </div>
   );
@@ -477,7 +531,7 @@ function AdminPage() {
                       <td>{fmt(o.created_at)}</td><td>{o.email}</td>
                       <td><span className={`badge badge-${o.status}`}>{o.status}</span></td>
                       <td>{o.style} / {o.background} / {o.outfit}</td>
-                      <td>{o.promo ? 'promo $0' : o.paid ? `$${(o.amount_cents/100).toFixed(2)}` : '—'}</td>
+                      <td>{o.admin ? 'admin $0' : o.paid ? `$${(o.amount_cents/100).toFixed(2)}` : '—'}</td>
                       <td>{o.uploads}</td><td>{o.results}</td><td className="cell-error">{o.error || ''}</td>
                     </tr>
                   ))}
