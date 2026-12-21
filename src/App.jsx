@@ -1,4 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { supabase, authConfigured } from './supabaseClient.js';
+
+function useAuth() {
+  const [session, setSession] = useState(null);
+  const [authLoading, setAuthLoading] = useState(authConfigured);
+  useEffect(() => {
+    if (!supabase) { setAuthLoading(false); return; }
+    supabase.auth.getSession().then(({ data }) => { setSession(data.session); setAuthLoading(false); });
+    const { data: sub } = supabase.auth.onAuthStateChange((_e, sess) => { setSession(sess); setAuthLoading(false); });
+    return () => sub.subscription.unsubscribe();
+  }, []);
+  return { session, user: session?.user || null, authLoading };
+}
+async function authHeaders(session) {
+  return session?.access_token ? { Authorization: `Bearer ${session.access_token}` } : {};
+}
 
 const STYLES = [
   { id: 'corporate', label: 'Corporate', desc: 'Classic, boardroom-ready' },
@@ -59,6 +75,7 @@ export default function App() {
   const [background, setBackground] = useState(BACKGROUNDS[0]);
   const [outfit, setOutfit] = useState(OUTFITS[0]);
   const [promoCode, setPromoCode] = useState('');
+  const { session, user } = useAuth();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const fileInput = useRef(null);
@@ -66,6 +83,7 @@ export default function App() {
   useEffect(() => {
     fetch('/api/health').then((r) => r.json()).then(setHealth).catch(() => setHealth({ demoMode: true }));
   }, []);
+  useEffect(() => { if (user?.email) setEmail(user.email); }, [user?.email]);
 
   const previews = useMemo(() => files.map((f) => URL.createObjectURL(f)), [files]);
   useEffect(() => () => previews.forEach((u) => URL.revokeObjectURL(u)), [previews]);
@@ -85,7 +103,7 @@ export default function App() {
     try {
       const orderRes = await fetch('/api/orders', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...(await authHeaders(session)) },
         body: JSON.stringify({ email, style, background, outfit }),
       });
       const { order, error: orderError } = await orderRes.json();
@@ -107,6 +125,8 @@ export default function App() {
   }
 
   if (window.location.pathname === '/privacy' || window.location.pathname === '/terms') return <LegalPage kind={window.location.pathname.slice(1)} />;
+  if (window.location.pathname === '/login') return <AuthPage />;
+  if (window.location.pathname === '/admin') return <AdminPage />;
   if (orderId) return <OrderStatus orderId={orderId} onReset={() => { setOrderId(null); window.history.replaceState({}, '', '/'); }} />;
 
   return (
@@ -119,7 +139,15 @@ export default function App() {
           <a href="#pricing">Pricing</a>
           <a href="#faq">FAQ</a>
         </nav>
-        <a className="btn btn-primary" href="#start">Start now →</a>
+        <div className="nav-auth">
+          {user ? <>
+            <span className="nav-email">{user.email}</span>
+            <button className="btn btn-ghost" onClick={async () => { await supabase.auth.signOut(); window.location.reload(); }}>Log out</button>
+          </> : <>
+            <a className="btn btn-ghost" href="/login">Log in</a>
+            <a className="btn btn-primary" href="#start">Start now →</a>
+          </>}
+        </div>
       </header>
 
       {health?.demoMode && (
@@ -254,7 +282,7 @@ export default function App() {
       <footer className="footer">
         <Logo />
         <p>© {new Date().getFullYear()} HeadshotProMax.com — Professional headshots, minus the studio.</p>
-        <p><a href="/privacy">Privacy</a> · <a href="/terms">Terms</a></p>
+        <p><a href="/privacy">Privacy</a> · <a href="/terms">Terms</a> · <a href="/admin">Admin</a></p>
         <p className="muted">AI-generated images may not be a perfect likeness. Keep your order link private — it is your access key to your gallery.</p>
       </footer>
     </div>
@@ -341,5 +369,138 @@ function LegalPage({ kind }) {
         <p>Only upload photos of yourself, or photos you have permission to use. You receive a license to use your generated headshots for personal and professional purposes.</p>
       </>}
     </main></div>
+  );
+}
+
+function AuthPage() {
+  const params = new URLSearchParams(window.location.search);
+  const [mode, setMode] = useState(params.get('mode') === 'signup' ? 'signup' : 'login');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const { user } = useAuth();
+
+  async function submit(e) {
+    e.preventDefault(); setError(''); setNotice(''); setBusy(true);
+    try {
+      if (mode === 'signup') {
+        const { data, error } = await supabase.auth.signUp({ email, password });
+        if (error) throw error;
+        if (!data.session) setNotice('Account created. Check your email to confirm your address, then log in.');
+        else window.location.href = '/';
+      } else {
+        const { error } = await supabase.auth.signInWithPassword({ email, password });
+        if (error) throw error;
+        window.location.href = params.get('next') || '/';
+      }
+    } catch (err) { setError(err.message); }
+    setBusy(false);
+  }
+
+  return (
+    <div className="status-page">
+      <header className="nav"><Logo /><a className="btn btn-ghost" href="/">Home</a></header>
+      <main className="status-card auth-card">
+        <h1>{mode === 'signup' ? 'Create your account' : 'Welcome back'}</h1>
+        {!authConfigured && <p className="demo-note">Login isn't configured yet on this deployment (VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY missing). You can still order without an account.</p>}
+        {user && <p className="status-line">Logged in as {user.email}</p>}
+        {authConfigured && !user && (
+          <form className="auth-form" onSubmit={submit}>
+            <label>Email<input type="email" required autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} /></label>
+            <label>Password<input type="password" required minLength={6} autoComplete={mode === 'signup' ? 'new-password' : 'current-password'} value={password} onChange={(e) => setPassword(e.target.value)} /></label>
+            {error && <p className="error">{error}</p>}
+            {notice && <p className="demo-note">{notice}</p>}
+            <button className="btn btn-primary btn-lg btn-block" disabled={busy}>{busy ? 'Working…' : mode === 'signup' ? 'Sign up' : 'Log in'}</button>
+          </form>
+        )}
+        {user && <button className="btn btn-ghost" onClick={async () => { await supabase.auth.signOut(); window.location.reload(); }}>Log out</button>}
+        <p className="muted">
+          {mode === 'signup'
+            ? <>Already have an account? <a className="link" href="/login">Log in</a></>
+            : <>New here? <a className="link" href="/login?mode=signup">Create an account</a></>}
+        </p>
+      </main>
+    </div>
+  );
+}
+
+function AdminPage() {
+  const { session, user, authLoading } = useAuth();
+  const [data, setData] = useState(null);
+  const [error, setError] = useState('');
+  const [loading, setLoading] = useState(false);
+
+  async function load() {
+    if (!session) return;
+    setLoading(true); setError('');
+    try {
+      const res = await fetch('/api/admin/logs', { headers: await authHeaders(session) });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Could not load logs.');
+      setData(json);
+    } catch (err) { setError(err.message); }
+    setLoading(false);
+  }
+  useEffect(() => { if (session) load(); }, [session?.access_token]);
+
+  const fmt = (t) => t ? new Date(t).toLocaleString() : '—';
+  return (
+    <div className="status-page">
+      <header className="nav"><Logo />
+        <div className="nav-auth">
+          {user && <span className="nav-email">{user.email}</span>}
+          <a className="btn btn-ghost" href="/">Home</a>
+        </div>
+      </header>
+      <main className="admin-card">
+        <h1>Admin — creation logs</h1>
+        {!authConfigured && <p className="demo-note">Login isn't configured yet (VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY missing in Render, then redeploy).</p>}
+        {authConfigured && authLoading && <p>Checking session…</p>}
+        {authConfigured && !authLoading && !user && (
+          <><p>Log in with the admin account to see creation logs.</p>
+          <a className="btn btn-primary btn-lg" href="/login?next=/admin">Log in</a></>
+        )}
+        {user && error && <p className="error">{error}</p>}
+        {user && !error && (
+          <>
+            <p><button className="btn btn-primary" disabled={loading} onClick={load}>{loading ? 'Refreshing…' : 'Refresh logs'}</button></p>
+            {!data && loading && <p>Loading logs…</p>}
+            {data && <>
+              <h2 className="admin-h2">Orders ({data.orders.length})</h2>
+              <div className="table-wrap"><table className="logs-table">
+                <thead><tr><th>Created</th><th>Email</th><th>Status</th><th>Look</th><th>Paid</th><th>Photos</th><th>Results</th><th>Error</th></tr></thead>
+                <tbody>
+                  {data.orders.map((o) => (
+                    <tr key={o.id}>
+                      <td>{fmt(o.created_at)}</td><td>{o.email}</td>
+                      <td><span className={`badge badge-${o.status}`}>{o.status}</span></td>
+                      <td>{o.style} / {o.background} / {o.outfit}</td>
+                      <td>{o.promo ? 'promo $0' : o.paid ? `$${(o.amount_cents/100).toFixed(2)}` : '—'}</td>
+                      <td>{o.uploads}</td><td>{o.results}</td><td className="cell-error">{o.error || ''}</td>
+                    </tr>
+                  ))}
+                  {!data.orders.length && <tr><td colSpan="8">No orders yet.</td></tr>}
+                </tbody>
+              </table></div>
+              <h2 className="admin-h2">Generation events ({data.events.length})</h2>
+              <div className="table-wrap"><table className="logs-table">
+                <thead><tr><th>Time</th><th>Event</th><th>Order</th><th>Detail</th></tr></thead>
+                <tbody>
+                  {data.events.map((e, i) => (
+                    <tr key={e.id || i}><td>{fmt(e.created_at)}</td>
+                      <td><span className="badge">{e.event}</span></td>
+                      <td className="mono">{e.order_id ? e.order_id.slice(0, 8) : '—'}</td>
+                      <td>{e.detail || ''}</td></tr>
+                  ))}
+                  {!data.events.length && <tr><td colSpan="4">No events yet. If this stays empty, re-run supabase/schema.sql in Supabase to create generation_logs.</td></tr>}
+                </tbody>
+              </table></div>
+            </>}
+          </>
+        )}
+      </main>
+    </div>
   );
 }

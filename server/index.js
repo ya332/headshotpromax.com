@@ -31,6 +31,9 @@ const cloudflareReady = Boolean(process.env.CLOUDFLARE_ACCOUNT_ID && process.env
 // In-memory fallback so the app runs in demo mode before keys are configured.
 // Orders here vanish on restart; production must set Supabase env vars.
 const demoOrders = new Map();
+const demoLogs = []; // generation events in demo mode (no Supabase)
+// Admin is enforced server-side only; the frontend merely shows/hides links.
+const ADMIN_EMAIL = 'alparslanyigitcan@gmail.com';
 
 const STATUSES = ['created', 'uploaded', 'checkout_started', 'paid', 'queued_for_generation', 'generating', 'ready', 'failed'];
 const ALLOWED = {
@@ -60,6 +63,49 @@ function isPromoCode(code) {
   const a = crypto.createHash('sha256').update(code).digest();
   const b = crypto.createHash('sha256').update(expected).digest();
   return crypto.timingSafeEqual(a, b);
+}
+// ---------- Auth (Supabase JWT) + generation logs ----------
+async function getAuthUser(req) {
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7) : null;
+  if (!token) return null;
+  if (!supabase) return null;
+  try {
+    const { data, error } = await supabase.auth.getUser(token);
+    if (error || !data?.user) return null;
+    return data.user;
+  } catch { return null; }
+}
+async function optionalAuth(req, res, next) {
+  req.user = await getAuthUser(req).catch(() => null);
+  next();
+}
+async function requireAdmin(req, res, next) {
+  const header = req.headers.authorization || '';
+  if (!header.startsWith('Bearer ') || header.length < 20) {
+    return res.status(401).json({ error: 'Login required.' });
+  }
+  if (!supabase) return res.status(503).json({ error: 'Auth is not configured on the server.' });
+  const user = await getAuthUser(req);
+  if (!user) return res.status(401).json({ error: 'Invalid or expired session. Please log in again.' });
+  if ((user.email || '').trim().toLowerCase() !== ADMIN_EMAIL) {
+    return res.status(403).json({ error: 'Admin access only.' });
+  }
+  req.user = user;
+  next();
+}
+// Best-effort event log: never breaks the order flow, and tolerates the
+// generation_logs table not existing yet (schema.sql not re-run).
+async function logEvent(orderId, event, detail = '') {
+  const row = { order_id: orderId || null, event, detail: String(detail || '').slice(0, 500),
+    created_at: new Date().toISOString() };
+  demoLogs.unshift(row); if (demoLogs.length > 500) demoLogs.length = 500;
+  console.log(`[log] ${event} order=${orderId || '-'} ${row.detail}`);
+  if (!supabase) return;
+  try {
+    const { error } = await supabase.from('generation_logs').insert(row);
+    if (error) console.error('[log] insert failed (table missing?)', error.message);
+  } catch (e) { console.error('[log] insert failed', e.message); }
 }
 const polling = new Set();
 async function sendReadyEmail(order) {
@@ -137,10 +183,11 @@ async function generateOne(order, selfieBuffer, i, backgrounds) {
 async function triggerGeneration(order) {
   if (['generating','ready'].includes(order.status) && order.result_paths?.length) return order;
   if (!cloudflareReady) {
-    console.log(`[generation] Order ${order.id} paid; Cloudflare not configured -> queued_for_generation`);
+    await logEvent(order.id, 'generation_queued', 'Cloudflare not configured');
     return updateOrder(order.id, { status: 'queued_for_generation' });
   }
   if (!supabase) throw new Error('Supabase is required for generation (selfie storage).');
+  await logEvent(order.id, 'generation_started', `${PACK_SIZE} headshots, ${order.style}/${order.background}/${order.outfit}`);
   await updateOrder(order.id, { status: 'generating', error: null });
   const { data: files } = await supabase.storage.from('selfies').list(order.id);
   const selfiePaths = (files || []).map((f) => `${order.id}/${f.name}`).sort();
@@ -166,10 +213,13 @@ async function triggerGeneration(order) {
     } catch (e) { console.error('[generation]', i, e.message); errors.push(e.message); }
   }
   if (!resultPaths.length) {
+    await logEvent(order.id, 'generation_failed', errors[0] || 'no results');
     // Quota/failure: no paid fallback. Failed status exposes the retry button.
     return updateOrder(order.id, { status: 'failed',
       error: `Generation failed (free daily quota may be exhausted). Please retry later. ${errors[0] || ''}`.slice(0,500) });
   }
+  await logEvent(order.id, errors.length ? 'generation_partial' : 'generation_succeeded',
+    `${resultPaths.length}/${PACK_SIZE} headshots delivered`);
   const ready = await updateOrder(order.id, { status: 'ready', result_paths: resultPaths,
     error: errors.length ? `${errors.length} of ${PACK_SIZE} generations failed; delivered ${resultPaths.length}.` : null });
   await sendReadyEmail(ready);
@@ -198,6 +248,7 @@ app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), async
         }
         // Idempotent: a webhook retry must not downgrade generating/ready.
         if (['generating','ready'].includes(existing.status)) return res.json({ received: true });
+        await logEvent(orderId, 'paid', `Stripe checkout completed, ${session.amount_total ?? existing.amount_cents} cents`);
         const order = await updateOrder(orderId, { status: 'paid', stripe_session_id: session.id });
         if (order) await triggerGeneration(order);
       } catch (err) {
@@ -223,12 +274,15 @@ app.get('/api/health', (req, res) => {
     packSize: PACK_SIZE,
     demoMode: !supabase || !stripe || !cloudflareReady,
     emailDelivery: Boolean(process.env.RESEND_API_KEY && process.env.EMAIL_FROM),
+    authConfigured: Boolean(supabase),
     priceCents: PRICE_CENTS,
   });
 });
 
-app.post('/api/orders', rateLimit(10, 60_000), async (req, res) => {
-  const { email, style = 'corporate', background = 'studio gray', outfit = 'business suit' } = req.body || {};
+app.post('/api/orders', rateLimit(10, 60_000), optionalAuth, async (req, res) => {
+  const { style = 'corporate', background = 'studio gray', outfit = 'business suit' } = req.body || {};
+  // Logged-in orders are linked to the account and use the account email.
+  const email = req.user?.email || req.body?.email;
   if (!email || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     return res.status(400).json({ error: 'A valid email is required.' });
   }
@@ -238,6 +292,7 @@ app.post('/api/orders', rateLimit(10, 60_000), async (req, res) => {
   const order = {
     id: crypto.randomUUID(),
     email,
+    user_id: req.user?.id || null,
     style,
     background,
     outfit,
@@ -248,7 +303,8 @@ app.post('/api/orders', rateLimit(10, 60_000), async (req, res) => {
   };
   try {
     await saveOrder(order);
-    res.status(201).json({ order });
+    await logEvent(order.id, 'order_created', `${email} ${style}/${background}/${outfit}${req.user ? ' (logged in)' : ''}`);
+    res.status(201).json({ order: { ...order, email: maskEmail(order.email) } });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'Could not create order.' });
@@ -291,6 +347,7 @@ app.post('/api/orders/:id/uploads', rateLimit(10, 60_000), upload.array('selfies
       paths.push(storagePath);
     }
     await updateOrder(order.id, { status: 'uploaded', upload_paths: paths });
+    await logEvent(order.id, 'uploaded', `${paths.length} selfies`);
     res.json({ ok: true, uploaded: paths.length, demoMode: !supabase });
   } catch (err) {
     console.error(err);
@@ -312,6 +369,7 @@ app.post('/api/orders/:id/checkout', rateLimit(5, 60_000), async (req, res) => {
     if (!isPromoCode(promoCode)) return res.status(403).json({ error: 'Invalid promo code.' });
     // Skip Stripe: mark paid/promo (stripe_session_id marker enables retry/poll), generate free.
     try {
+      await logEvent(order.id, 'promo_checkout', 'Promo code accepted, free generation');
       const paid = await updateOrder(order.id, { status: 'paid', amount_cents: 0, stripe_session_id: 'promo' });
       // Fire generation without blocking the redirect; status page polls.
       triggerGeneration(paid).catch(async (err) => {
@@ -326,6 +384,7 @@ app.post('/api/orders/:id/checkout', rateLimit(5, 60_000), async (req, res) => {
   }
   if (!stripe) {
     // Demo mode: skip payment, queue generation, send user to the status page.
+    await logEvent(order.id, 'checkout_started', 'Demo mode, payment simulated');
     await updateOrder(order.id, { status: 'queued_for_generation' });
     return res.json({ url: `${APP_URL}/?order=${order.id}&demo=1`, demoMode: true });
   }
@@ -348,6 +407,7 @@ app.post('/api/orders/:id/checkout', rateLimit(5, 60_000), async (req, res) => {
       success_url: `${APP_URL}/?order=${order.id}&paid=1`,
       cancel_url: `${APP_URL}/?order=${order.id}&canceled=1`,
     });
+    await logEvent(order.id, 'checkout_started', `Stripe session created, ${PRICE_CENTS} cents`);
     await updateOrder(order.id, { status: 'checkout_started', stripe_session_id: session.id });
     res.json({ url: session.url });
   } catch (err) {
@@ -360,6 +420,7 @@ app.post('/api/orders/:id/retry', rateLimit(3, 60_000), async (req, res) => {
   const order = await getOrder(req.params.id);
   if (!order) return res.status(404).json({ error: 'Order not found.' });
   if (order.status !== 'failed' || !order.stripe_session_id) return res.status(409).json({ error: 'Only a failed paid order can be retried.' });
+  await logEvent(order.id, 'retry_requested', 'Customer retried failed generation');
   try { const o = await triggerGeneration({ ...order, status: 'paid', result_paths: [] }); res.json({ status: o.status }); }
   catch(e){ console.error('[retry]',e); res.status(500).json({ error: 'Retry failed. Please contact support.' }); }
 });
@@ -395,6 +456,42 @@ app.get('/api/orders/:id', rateLimit(120, 60_000), async (req, res) => {
     results,
     generationConfigured: cloudflareReady,
   });
+});
+
+// ---------- Admin logs (admin email only, enforced above) ----------
+app.get('/api/admin/logs', rateLimit(30, 60_000), requireAdmin, async (req, res) => {
+  try {
+    let orders = [];
+    let events = demoLogs.slice(0, 200);
+    if (supabase) {
+      const { data, error } = await supabase.from('orders').select('*')
+        .order('created_at', { ascending: false }).limit(100);
+      if (error) throw error;
+      orders = data || [];
+      const logs = await supabase.from('generation_logs').select('*')
+        .order('created_at', { ascending: false }).limit(200);
+      // Table may not exist until schema.sql is re-run; fall back to in-memory.
+      if (!logs.error && logs.data?.length) events = logs.data;
+    } else {
+      orders = [...demoOrders.values()].sort((a,b)=>String(b.created_at).localeCompare(String(a.created_at))).slice(0,100);
+    }
+    res.json({
+      orders: orders.map((o) => ({
+        id: o.id, email: o.email, user_id: o.user_id || null, status: o.status,
+        style: o.style, background: o.background, outfit: o.outfit,
+        amount_cents: o.amount_cents,
+        promo: o.stripe_session_id === 'promo',
+        paid: ['paid','generating','ready','queued_for_generation'].includes(o.status) && Boolean(o.stripe_session_id),
+        uploads: o.upload_paths?.length || 0, results: o.result_paths?.length || 0,
+        error: o.error || null, created_at: o.created_at, updated_at: o.updated_at,
+      })),
+      events: events.map((e) => ({ id: e.id || null, order_id: e.order_id, event: e.event,
+        detail: e.detail, created_at: e.created_at })),
+    });
+  } catch (err) {
+    console.error('[admin]', err);
+    res.status(500).json({ error: 'Could not load logs.' });
+  }
 });
 
 app.use('/api', (req,res)=>res.status(404).json({error:'Not found.'}));

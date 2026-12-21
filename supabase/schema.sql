@@ -51,7 +51,20 @@ create table if not exists public.profiles (
   created_at timestamptz not null default now()
 );
 
+-- Creation/generation event log, written by the server (service role),
+-- read only via the admin API. Safe to re-run; add this table by re-running
+-- this whole file in the SQL Editor.
+create table if not exists public.generation_logs (
+  id uuid primary key default gen_random_uuid(),
+  order_id uuid references public.orders (id) on delete cascade,
+  event text not null,
+  detail text,
+  created_at timestamptz not null default now()
+);
+
 create index if not exists orders_email_idx on public.orders (email);
+create index if not exists generation_logs_order_idx on public.generation_logs (order_id);
+create index if not exists generation_logs_created_idx on public.generation_logs (created_at desc);
 create index if not exists orders_status_idx on public.orders (status);
 create index if not exists uploads_order_idx on public.uploads (order_id);
 create index if not exists results_order_idx on public.results (order_id);
@@ -62,6 +75,8 @@ alter table public.orders enable row level security;
 alter table public.uploads enable row level security;
 alter table public.results enable row level security;
 alter table public.profiles enable row level security;
+-- No policies on generation_logs: only the service role (server/admin API) reads it.
+alter table public.generation_logs enable row level security;
 
 drop policy if exists "users read own orders" on public.orders;
 create policy "users read own orders" on public.orders

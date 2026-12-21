@@ -104,6 +104,7 @@ no paid fallback provider.
 | POST | `/api/orders/:id/checkout` | Stripe Checkout session ($20) → `{url}`; `{promoCode}` skips Stripe if it matches `PROMO_CODE` |
 | POST | `/api/stripe/webhook` | Marks paid, triggers generation |
 | GET | `/api/orders/:id` | Status + signed result URLs when ready |
+| GET | `/api/admin/logs` | Admin-only (Bearer JWT, admin email) orders + generation events |
 
 ## Promo free headshots
 
@@ -112,11 +113,26 @@ enable the optional "Promo code" field at checkout. A matching code skips
 Stripe, marks the order paid/promo ($0), and triggers generation. Wrong
 codes are rejected; when the env var is unset, promo checkout is disabled.
 
+## Auth + admin logs
+
+Email/password sign up + login at `/login` (Supabase Auth, session persisted).
+Set `VITE_SUPABASE_URL` + `VITE_SUPABASE_ANON_KEY` in Render (Supabase
+Settings -> API -> anon public key) and redeploy — Vite bakes them in at
+build time. Without them the login page shows a not-configured notice and
+guest ordering still works. Supabase may require email confirmation on sign
+up (Authentication -> Providers -> Email to change).
+
+Orders created while logged in are linked to the account (`user_id`) and use
+the account email. The admin account (hardcoded server-side in
+`server/index.js`) can open `/admin` to see recent orders and generation
+events. Events are written to `public.generation_logs` — re-run
+`supabase/schema.sql` in the SQL Editor to create that table; until then log
+writes are best-effort and the admin page falls back to in-memory events.
+
 ## Notes / next steps
 
 - Order status page is reachable by order UUID link (`/?order=<id>`); the UUID
   is the access key, email is masked in the API, and uploads lock after payment.
-  Add Supabase Auth login before scaling ads.
 - Optional email delivery: set `RESEND_API_KEY` + `EMAIL_FROM` (verified domain
   in Resend) and the gallery link is emailed when generation finishes.
 - Privacy/terms pages live at `/privacy` and `/terms`. Still add a
