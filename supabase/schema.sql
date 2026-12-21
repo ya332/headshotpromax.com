@@ -19,9 +19,17 @@ create table if not exists public.orders (
   outfit text not null default 'business suit',
   status text not null default 'created'
     check (status in ('created','uploaded','checkout_started','paid',
-                      'queued_for_generation','generating','ready','failed')),
+                      'queued_for_generation','generating','ready','failed',
+                      'pending','refunded')),
   amount_cents integer not null default 2000,
+  package_id text not null default 'headshot-pack-8',
+  credits integer not null default 8,
+  currency text not null default 'usd',
+  metadata jsonb not null default '{}'::jsonb,
   stripe_session_id text,
+  stripe_payment_intent_id text,
+  access_token_hash text,
+  paid_at timestamptz,
   provider_prediction_id text,
   upload_paths text[] default '{}',
   result_paths text[] default '{}',
@@ -41,6 +49,26 @@ alter table public.orders add column if not exists error text;
 alter table public.orders add column if not exists amount_cents integer not null default 2000;
 alter table public.orders add column if not exists created_at timestamptz not null default now();
 alter table public.orders add column if not exists updated_at timestamptz not null default now();
+-- Live table (2026-12-21) had a different orders schema: no style/background/
+-- outfit columns, package_id NOT NULL without default, and a status check
+-- allowing only pending/paid/failed/refunded -- every order insert failed.
+alter table public.orders add column if not exists style text not null default 'corporate';
+alter table public.orders add column if not exists background text not null default 'studio gray';
+alter table public.orders add column if not exists outfit text not null default 'business suit';
+alter table public.orders add column if not exists package_id text not null default 'headshot-pack-8';
+alter table public.orders add column if not exists credits integer not null default 8;
+alter table public.orders add column if not exists currency text not null default 'usd';
+alter table public.orders add column if not exists metadata jsonb not null default '{}'::jsonb;
+alter table public.orders add column if not exists stripe_payment_intent_id text;
+alter table public.orders add column if not exists access_token_hash text;
+alter table public.orders add column if not exists paid_at timestamptz;
+alter table public.orders alter column package_id set default 'headshot-pack-8';
+alter table public.orders alter column metadata set default '{}'::jsonb;
+alter table public.orders drop constraint if exists orders_status_check;
+alter table public.orders add constraint orders_status_check
+  check (status in ('created','uploaded','checkout_started','paid',
+                    'queued_for_generation','generating','ready','failed',
+                    'pending','refunded'));
 
 create table if not exists public.uploads (
   id uuid primary key default gen_random_uuid(),

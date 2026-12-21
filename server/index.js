@@ -116,17 +116,47 @@ async function sendReadyEmail(order) {
   } catch(e){ console.error('[email]', e); }
 }
 
+// Live orders table (2026-12-21) predates this app's schema: it has no
+// style/background/outfit columns, package_id is NOT NULL with no default,
+// and orders_status_check only allows pending/paid/failed/refunded.
+// Map internal fields into metadata + a DB-legal status so order creation
+// works on that table; schema.sql also fixes the table canonically.
+const DB_STATUS = { created: 'pending', uploaded: 'pending', checkout_started: 'pending',
+  paid: 'paid', queued_for_generation: 'paid', generating: 'paid', ready: 'paid', failed: 'failed' };
+function hydrateOrder(row) {
+  if (!row) return row;
+  const meta = row.metadata || {};
+  return { ...row,
+    style: row.style || meta.style || 'corporate',
+    background: row.background || meta.background || 'studio gray',
+    outfit: row.outfit || meta.outfit || 'business suit',
+    status: meta.app_status || row.status };
+}
+function toDbOrder(order) {
+  const payload = { ...order };
+  payload.metadata = { ...(order.metadata || {}),
+    style: order.style, background: order.background, outfit: order.outfit,
+    app_status: order.status };
+  if (!payload.package_id) payload.package_id = 'headshot-pack-8';
+  if (payload.credits == null) payload.credits = PACK_SIZE;
+  if (!payload.currency) payload.currency = 'usd';
+  payload.status = DB_STATUS[order.status] || order.status;
+  return payload;
+}
+
 async function saveOrder(order) {
   if (!supabase) { demoOrders.set(order.id, order); return order; }
-  let payload = { ...order };
-  for (let attempt = 0; attempt < 6; attempt++) {
+  let payload = toDbOrder(order);
+  for (let attempt = 0; attempt < 8; attempt++) {
     const { data, error } = await supabase.from('orders').upsert(payload).select().single();
-    if (!error) return data;
+    if (!error) return hydrateOrder(data);
     console.error('[orders] save failed:', error.code || '', error.message, error.details || '', error.hint || '');
     // Resilient to schema drift: drop the offending column and retry so
-    // order creation never breaks (e.g. user_id missing on an old table).
+    // order creation never breaks (e.g. style missing on the live table).
     const m = /column '?([a-z_]+)'?|Could not find the '([a-z_]+)' column/i.exec(error.message || '');
     const col = m && (m[1] || m[2]);
+    if (error.code === '23514' && payload.status !== 'pending') { payload.status = 'pending'; continue; }
+    if (error.code === '23502' && col === 'package_id') { payload.package_id = 'headshot-pack-8'; continue; }
     if (col && col in payload && col !== 'id') { delete payload[col]; continue; }
     throw error;
   }
@@ -137,7 +167,7 @@ async function getOrder(id) {
   if (!supabase) return demoOrders.get(id) || null;
   const { data, error } = await supabase.from('orders').select('*').eq('id', id).single();
   if (error) return null;
-  return data;
+  return hydrateOrder(data);
 }
 
 async function updateOrder(id, patch) {
@@ -478,7 +508,7 @@ app.get('/api/my/orders', rateLimit(60, 60_000), requireAuth, async (req, res) =
         .or(`user_id.eq.${req.user.id},email.eq.${req.user.email}`)
         .order('created_at', { ascending: false }).limit(100);
       if (error) throw error;
-      orders = data || [];
+      orders = (data || []).map(hydrateOrder);
     } else {
       orders = [...demoOrders.values()].filter((o) => o.user_id === req.user.id || o.email === req.user.email)
         .sort((a,b)=>String(b.created_at).localeCompare(String(a.created_at)));
@@ -513,7 +543,7 @@ app.get('/api/admin/logs', rateLimit(30, 60_000), requireAdmin, async (req, res)
       const { data, error } = await supabase.from('orders').select('*')
         .order('created_at', { ascending: false }).limit(100);
       if (error) throw error;
-      orders = data || [];
+      orders = (data || []).map(hydrateOrder);
       const logs = await supabase.from('generation_logs').select('*')
         .order('created_at', { ascending: false }).limit(200);
       // Table may not exist until schema.sql is re-run; fall back to in-memory.
