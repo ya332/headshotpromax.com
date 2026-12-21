@@ -123,6 +123,11 @@ async function sendReadyEmail(order) {
 // works on that table; schema.sql also fixes the table canonically.
 const DB_STATUS = { created: 'pending', uploaded: 'pending', checkout_started: 'pending',
   paid: 'paid', queued_for_generation: 'paid', generating: 'paid', ready: 'paid', failed: 'failed' };
+// stripe_session_id has a UNIQUE constraint on the live orders table, so
+// non-Stripe checkout markers must be unique per order ('admin:<orderId>',
+// 'demo:<orderId>'), never a bare shared value like 'admin' — the second
+// admin order violated orders_stripe_session_id_key (2026-12-21).
+const isAdminMarker = (v) => v === 'admin' || String(v || '').startsWith('admin:');
 function hydrateOrder(row) {
   if (!row) return row;
   const meta = row.metadata || {};
@@ -130,13 +135,20 @@ function hydrateOrder(row) {
     style: row.style || meta.style || 'corporate',
     background: row.background || meta.background || 'studio gray',
     outfit: row.outfit || meta.outfit || 'business suit',
+    checkout_kind: meta.checkout_kind || (isAdminMarker(row.stripe_session_id) ? 'admin' : null),
     status: meta.app_status || row.status };
 }
 function toDbOrder(order) {
   const payload = { ...order };
+  delete payload.checkout_kind;
   payload.metadata = { ...(order.metadata || {}),
     style: order.style, background: order.background, outfit: order.outfit,
+    ...(order.checkout_kind ? { checkout_kind: order.checkout_kind } : {}),
     app_status: order.status };
+  // Normalize any legacy bare marker to a per-order unique value.
+  if (['admin', 'demo', 'promo'].includes(payload.stripe_session_id)) {
+    payload.stripe_session_id = `${payload.stripe_session_id}:${payload.id}`;
+  }
   if (!payload.package_id) payload.package_id = 'headshot-pack-8';
   if (payload.credits == null) payload.credits = PACK_SIZE;
   if (!payload.currency) payload.currency = 'usd';
@@ -155,6 +167,15 @@ async function saveOrder(order) {
     // order creation never breaks (e.g. style missing on the live table).
     const m = /column '?([a-z_]+)'?|Could not find the '([a-z_]+)' column/i.exec(error.message || '');
     const col = m && (m[1] || m[2]);
+    if (error.code === '23505' && /stripe_session_id/.test(`${error.message} ${error.details || ''}`)) {
+      // Unique violation on the checkout marker: make it unique per order
+      // (then per attempt) and retry instead of failing checkout.
+      const base = String(payload.stripe_session_id || 'marker').split(':')[0];
+      payload.stripe_session_id = payload.stripe_session_id === `${base}:${payload.id}`
+        ? `${base}:${payload.id}:${crypto.randomUUID().slice(0, 8)}`
+        : `${base}:${payload.id}`;
+      continue;
+    }
     if (error.code === '23514' && payload.status !== 'pending') { payload.status = 'pending'; continue; }
     if (error.code === '23502' && col === 'package_id') { payload.package_id = 'headshot-pack-8'; continue; }
     if (col && col in payload && col !== 'id') { delete payload[col]; continue; }
@@ -420,7 +441,7 @@ app.post('/api/orders/:id/checkout', rateLimit(5, 60_000), optionalAuth, async (
     // Admin free: skip Stripe, mark paid/admin, generate free.
     try {
       await logEvent(order.id, 'admin_checkout', 'Admin account, free generation');
-      const paid = await updateOrder(order.id, { status: 'paid', amount_cents: 0, stripe_session_id: 'admin' });
+      const paid = await updateOrder(order.id, { status: 'paid', amount_cents: 0, checkout_kind: 'admin', stripe_session_id: `admin:${order.id}` });
       triggerGeneration(paid).catch(async (err) => {
         console.error('[admin] generation trigger failed', err);
         await updateOrder(order.id, { status: 'queued_for_generation', error: String(err.message || err) }).catch(() => {});
@@ -433,9 +454,14 @@ app.post('/api/orders/:id/checkout', rateLimit(5, 60_000), optionalAuth, async (
   }
   if (!stripe) {
     // Demo mode: skip payment, queue generation, send user to the status page.
-    await logEvent(order.id, 'checkout_started', 'Demo mode, payment simulated');
-    await updateOrder(order.id, { status: 'queued_for_generation' });
-    return res.json({ url: `${APP_URL}/?order=${order.id}&demo=1`, demoMode: true });
+    try {
+      await logEvent(order.id, 'checkout_started', 'Demo mode, payment simulated');
+      await updateOrder(order.id, { status: 'queued_for_generation', checkout_kind: 'demo', stripe_session_id: `demo:${order.id}` });
+      return res.json({ url: `${APP_URL}/?order=${order.id}&demo=1`, demoMode: true });
+    } catch (err) {
+      console.error('[demo] checkout failed', err);
+      return res.status(500).json({ error: 'Could not start checkout.' });
+    }
   }
   try {
     const session = await stripe.checkout.sessions.create({
@@ -564,7 +590,7 @@ app.get('/api/admin/logs', rateLimit(30, 60_000), requireAdmin, async (req, res)
         id: o.id, email: o.email, user_id: o.user_id || null, status: o.status,
         style: o.style, background: o.background, outfit: o.outfit,
         amount_cents: o.amount_cents,
-        admin: o.stripe_session_id === 'admin',
+        admin: o.checkout_kind === 'admin' || isAdminMarker(o.stripe_session_id),
         paid: ['paid','generating','ready','queued_for_generation'].includes(o.status) && Boolean(o.stripe_session_id),
         uploads: o.upload_paths?.length || 0, results: o.result_paths?.length || 0,
         error: o.error || null, created_at: o.created_at, updated_at: o.updated_at,
