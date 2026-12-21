@@ -52,6 +52,15 @@ function rateLimit(max, windowMs) {
   };
 }
 const maskEmail = (e='') => { const [u,d]=e.split('@'); return d ? `${u.slice(0,2)}***@${d}` : '***'; };
+// Admin free checkout: enabled only when ADMIN_ACCESS_CODE is set in env.
+// Constant-time compare; the code is never logged or stored.
+function isAdminCode(code) {
+  const expected = process.env.ADMIN_ACCESS_CODE;
+  if (!expected || typeof code !== 'string' || !code) return false;
+  const a = crypto.createHash('sha256').update(code).digest();
+  const b = crypto.createHash('sha256').update(expected).digest();
+  return crypto.timingSafeEqual(a, b);
+}
 const polling = new Set();
 async function sendReadyEmail(order) {
   if (!process.env.RESEND_API_KEY || !process.env.EMAIL_FROM || order._emailed) return;
@@ -266,7 +275,7 @@ app.post('/api/orders/:id/uploads', rateLimit(10, 60_000), upload.array('selfies
     (b.toString('ascii',0,4)==='RIFF'&&b.toString('ascii',8,12)==='WEBP') ||
     ['ftypheic','ftypheix','ftypmif1','ftypmsf1'].includes(b.toString('ascii',4,12));
   if (files.some((f)=>!magicOk(f.buffer))) return res.status(400).json({ error: 'One file is not a valid JPG, PNG, WebP or HEIC image.' });
-  if (files.length < 6) return res.status(400).json({ error: 'Upload at least 6 selfies.' });
+  if (files.length < 3) return res.status(400).json({ error: 'Upload at least 3 selfies.' });
   if (files.length > 12) return res.status(400).json({ error: 'Upload at most 12 selfies.' });
   try {
     const paths = [];
@@ -289,14 +298,31 @@ app.post('/api/orders/:id/uploads', rateLimit(10, 60_000), upload.array('selfies
   }
 });
 
-app.post('/api/orders/:id/checkout', rateLimit(10, 60_000), async (req, res) => {
+app.post('/api/orders/:id/checkout', rateLimit(5, 60_000), async (req, res) => {
   const order = await getOrder(req.params.id);
   if (!order) return res.status(404).json({ error: 'Order not found.' });
-  if (!order.upload_paths || order.upload_paths.length < 6) {
-    return res.status(400).json({ error: 'Upload at least 6 selfies before checkout.' });
+  if (!order.upload_paths || order.upload_paths.length < 3) {
+    return res.status(400).json({ error: 'Upload at least 3 selfies before checkout.' });
   }
   if (['paid', 'generating', 'ready'].includes(order.status)) {
     return res.status(409).json({ error: 'This order has already been paid.' });
+  }
+  const adminCode = req.body?.adminCode;
+  if (adminCode != null && adminCode !== '') {
+    if (!isAdminCode(adminCode)) return res.status(403).json({ error: 'Invalid admin code.' });
+    // Skip Stripe: mark paid/admin (stripe_session_id marker enables retry/poll), generate free.
+    try {
+      const paid = await updateOrder(order.id, { status: 'paid', amount_cents: 0, stripe_session_id: 'admin' });
+      // Fire generation without blocking the redirect; status page polls.
+      triggerGeneration(paid).catch(async (err) => {
+        console.error('[admin] generation trigger failed', err);
+        await updateOrder(order.id, { status: 'queued_for_generation', error: String(err.message || err) }).catch(() => {});
+      });
+      return res.json({ url: `${APP_URL}/?order=${order.id}&admin=1`, admin: true });
+    } catch (err) {
+      console.error('[admin] checkout failed', err);
+      return res.status(500).json({ error: 'Could not start admin checkout.' });
+    }
   }
   if (!stripe) {
     // Demo mode: skip payment, queue generation, send user to the status page.

@@ -58,6 +58,7 @@ export default function App() {
   const [style, setStyle] = useState('corporate');
   const [background, setBackground] = useState(BACKGROUNDS[0]);
   const [outfit, setOutfit] = useState(OUTFITS[0]);
+  const [adminCode, setAdminCode] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const fileInput = useRef(null);
@@ -78,7 +79,7 @@ export default function App() {
 
   async function startCheckout() {
     setError('');
-    if (files.length < 6) return setError('Please upload at least 6 selfies (6–12 works best).');
+    if (files.length < 3) return setError('Please upload at least 3 selfies (3–12 works best).');
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return setError('Please enter a valid email for delivery.');
     setBusy(true);
     try {
@@ -95,7 +96,7 @@ export default function App() {
       const upRes = await fetch(`/api/orders/${order.id}/uploads`, { method: 'POST', body: form });
       if (!upRes.ok) throw new Error((await upRes.json()).error || 'Upload failed.');
 
-      const coRes = await fetch(`/api/orders/${order.id}/checkout`, { method: 'POST' });
+      const coRes = await fetch(`/api/orders/${order.id}/checkout`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(adminCode.trim() ? { adminCode: adminCode.trim() } : {}) });
       const { url, error: coError } = await coRes.json();
       if (!coRes.ok || !url) throw new Error(coError || 'Could not start checkout.');
       window.location.href = url;
@@ -151,7 +152,7 @@ export default function App() {
       <section id="how" className="section">
         <h2>How it works</h2>
         <div className="steps">
-          <div className="step"><span>1</span><h3>Upload 6–12 selfies</h3><p>Clear, recent photos of just you. Different angles and expressions help.</p></div>
+          <div className="step"><span>1</span><h3>Upload 3–12 selfies</h3><p>Clear, recent photos of just you. Different angles and expressions help.</p></div>
           <div className="step"><span>2</span><h3>Pick your look</h3><p>Choose a style, background, and outfit — corporate to creative.</p></div>
           <div className="step"><span>3</span><h3>Pay $20 once</h3><p>Secure checkout with Stripe. No subscription, no surprise renewals.</p></div>
           <div className="step"><span>4</span><h3>Download your 8 headshots</h3><p>Your 8 headshots appear in your gallery, ready to download in high resolution.</p></div>
@@ -182,8 +183,8 @@ export default function App() {
           >
             <input ref={fileInput} type="file" accept="image/*" multiple hidden onChange={onPick} />
             <p className="drop-title">Drop your selfies here, or click to browse</p>
-            <p>6–12 photos · JPG, PNG or WebP · just you, face visible, good light</p>
-            <p className={files.length >= 6 ? 'ok' : 'muted'}>{files.length} / 12 uploaded{files.length >= 6 ? ' — ready ✓' : ` — add ${6 - files.length} more`}</p>
+            <p>3–12 photos · JPG, PNG or WebP · just you, face visible, good light</p>
+            <p className={files.length >= 3 ? 'ok' : 'muted'}>{files.length} / 12 uploaded{files.length >= 3 ? ' — ready ✓' : ` — add ${3 - files.length} more`}</p>
           </div>
           {previews.length > 0 && (
             <div className="previews">
@@ -215,6 +216,9 @@ export default function App() {
             <label>Email for delivery
               <input type="email" placeholder="you@example.com" value={email} onChange={(e) => setEmail(e.target.value)} />
             </label>
+            <label>Admin code (optional)
+              <input type="password" autoComplete="off" placeholder="Leave blank unless you have one" value={adminCode} onChange={(e) => setAdminCode(e.target.value)} />
+            </label>
           </div>
 
           {error && <p className="error">{error}</p>}
@@ -241,7 +245,7 @@ export default function App() {
 
       <section id="faq" className="section">
         <h2>FAQ</h2>
-        <details><summary>What photos should I upload?</summary><p>6–12 clear, recent selfies of only you, with your face fully visible in good light. Avoid sunglasses, hats, heavy filters, and group photos.</p></details>
+        <details><summary>What photos should I upload?</summary><p>3–12 clear, recent selfies of only you, with your face fully visible in good light. Avoid sunglasses, hats, heavy filters, and group photos.</p></details>
         <details><summary>How long does it take?</summary><p>Typically about 30 minutes after payment. You'll get a gallery link to download your headshots.</p></details>
         <details><summary>Is it really just $20?</summary><p>Yes — 8 headshots, one $20 payment, no subscription or auto-renewal.</p></details>
         <details><summary>What happens to my photos?</summary><p>Uploads are stored in a private bucket and used only to generate your headshots. Results are delivered through private, expiring download links.</p></details>

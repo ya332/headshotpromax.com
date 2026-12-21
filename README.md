@@ -100,10 +100,17 @@ no paid fallback provider.
 |---|---|---|
 | GET | `/api/health` | Config status (demo mode detection) |
 | POST | `/api/orders` | Create order `{email, style, background, outfit}` |
-| POST | `/api/orders/:id/uploads` | Multipart `selfies` (6–12 images) → private bucket |
-| POST | `/api/orders/:id/checkout` | Stripe Checkout session ($20) → `{url}` |
+| POST | `/api/orders/:id/uploads` | Multipart `selfies` (3–12 images) → private bucket |
+| POST | `/api/orders/:id/checkout` | Stripe Checkout session ($20) → `{url}`; `{adminCode}` skips Stripe if it matches `ADMIN_ACCESS_CODE` |
 | POST | `/api/stripe/webhook` | Marks paid, triggers generation |
 | GET | `/api/orders/:id` | Status + signed result URLs when ready |
+
+## Admin free headshots
+
+Set `ADMIN_ACCESS_CODE` in Render (long random value; never commit it) to
+enable the optional "Admin code" field at checkout. A matching code skips
+Stripe, marks the order paid/admin ($0), and triggers generation. Wrong
+codes are rejected; when the env var is unset, admin checkout is disabled.
 
 ## Notes / next steps
 
