@@ -330,7 +330,7 @@ function LegalPage({ kind }) {
     <main className="status-card">
       <h1>{privacy ? 'Privacy Policy' : 'Terms of Service'}</h1>
       {privacy ? <>
-        <p>We collect your email and the selfies you upload only to create and deliver your headshots. Photos are stored in a private bucket, sent to our AI generation provider (Replicate) to produce your pack, and results are delivered through private, expiring links. Payment is processed by Stripe; we never see your card number.</p>
+        <p>We collect your email and the selfies you upload only to create and deliver your headshots. Photos are stored in a private bucket, sent to our AI generation provider (Cloudflare Workers AI) to produce your pack, and results are delivered through private, expiring links. Payment is processed by Stripe; we never see your card number.</p>
         <p>We do not sell your photos or use them to train models. To request deletion of your photos and results, contact support with your order link. Keep that link private — anyone with it can view your gallery.</p>
       </> : <>
         <p>HeadshotProMax provides a pack of 8 AI-generated headshots for a one-time $20 payment. No subscription. AI results vary and may not be a perfect likeness; if generation fails entirely, contact support for a retry or refund.</p>

@@ -7,6 +7,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import Stripe from 'stripe';
 import { createClient } from '@supabase/supabase-js';
+import sharp from 'sharp';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -20,14 +21,12 @@ const supabase = process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_K
   ? createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY)
   : null;
 const stripe = process.env.STRIPE_SECRET_KEY ? new Stripe(process.env.STRIPE_SECRET_KEY) : null;
-// Purpose-built FLUX Kontext headshot app on Replicate. It takes one selfie
-// (input_image) plus background/aspect_ratio, so a pack is several runs
-// across the customer's selfies and background variations. Only a token is
-// required; REPLICATE_MODEL overrides the model, REPLICATE_MODEL_VERSION
-// pins a specific version hash if ever needed.
-const REPLICATE_MODEL = process.env.REPLICATE_MODEL || 'flux-kontext-apps/professional-headshot';
+// Cloudflare Workers AI FLUX.2 [klein] 4B: free tier 10,000 neurons/day.
+// Multipart input, input images must be <512x512, output image is base64
+// in JSON (result.image) or binary depending on gateway response.
+const CF_MODEL = process.env.CLOUDFLARE_MODEL || '@cf/black-forest-labs/flux-2-klein-4b';
 const PACK_SIZE = Math.min(12, Math.max(1, Number(process.env.PACK_SIZE || 8)));
-const replicateReady = Boolean(process.env.REPLICATE_API_TOKEN);
+const cloudflareReady = Boolean(process.env.CLOUDFLARE_ACCOUNT_ID && process.env.CLOUDFLARE_API_TOKEN);
 
 // In-memory fallback so the app runs in demo mode before keys are configured.
 // Orders here vanish on restart; production must set Supabase env vars.
@@ -86,127 +85,86 @@ async function updateOrder(id, patch) {
   return saveOrder({ ...order, ...patch, updated_at: new Date().toISOString() });
 }
 
-// ---------- AI generation provider abstraction ----------
-// Map the site's background labels to the model's allowed values:
-// neutral | white | black | grey | office
-const BACKGROUND_MAP = {
-  'studio gray': 'grey',
-  'soft white': 'white',
-  'office blur': 'office',
-  'outdoor city': 'office',
-  'warm beige': 'neutral',
-};
-const BACKGROUND_VARIATIONS = ['grey', 'white', 'office', 'neutral', 'black'];
+// ---------- AI generation: Cloudflare Workers AI FLUX.2 [klein] ----------
+const BG_PROMPT = {
+  'studio gray':'seamless studio gray backdrop','soft white':'bright soft white studio backdrop',
+  'office blur':'modern office, softly blurred background','outdoor city':'outdoor city street, softly blurred background',
+  'warm beige':'warm beige studio backdrop'};
+const BG_VARIATIONS = Object.keys(BG_PROMPT);
 
-async function createPrediction(input) {
-  const version = process.env.REPLICATE_MODEL_VERSION;
-  const url = version
-    ? 'https://api.replicate.com/v1/predictions'
-    : `https://api.replicate.com/v1/models/${REPLICATE_MODEL}/predictions`;
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${process.env.REPLICATE_API_TOKEN}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(version ? { version, input } : { input }),
-  });
-  if (!res.ok) throw new Error(`Replicate error ${res.status}: ${await res.text()}`);
-  return res.json();
+export function buildCloudflareForm({ prompt, imageBuffer, seed }) {
+  const form = new FormData();
+  form.append('prompt', prompt);
+  form.append('input_image_0', new Blob([imageBuffer], { type: 'image/jpeg' }), 'selfie.jpg');
+  form.append('width', '1024'); form.append('height', '1280'); // 4:5 portrait
+  if (seed != null) form.append('seed', String(seed));
+  return form;
+}
+export function parseCloudflareImage(contentType, buffer) {
+  if (contentType?.startsWith('image/')) return buffer;
+  const json = JSON.parse(buffer.toString('utf8'));
+  const b64 = json?.result?.image || json?.image;
+  if (!json?.success && !b64) throw new Error(`Cloudflare error: ${JSON.stringify(json?.errors || json).slice(0,300)}`);
+  if (!b64) throw new Error('Cloudflare returned no image.');
+  return Buffer.from(b64.replace(/^data:image\/\w+;base64,/, ''), 'base64');
 }
 
-function parsePredictionIds(order) {
-  if (!order.provider_prediction_id) return [];
-  try {
-    const parsed = JSON.parse(order.provider_prediction_id);
-    return Array.isArray(parsed) ? parsed : [order.provider_prediction_id];
-  } catch {
-    return [order.provider_prediction_id]; // legacy single-id orders
-  }
+async function generateOne(order, selfieBuffer, i, backgrounds) {
+  const small = await sharp(selfieBuffer).rotate()
+    .resize(511, 511, { fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 90 }).toBuffer();
+  const bg = backgrounds[i % backgrounds.length];
+  const prompt = `Transform this selfie into a professional headshot of the same person, preserving their exact facial identity, age, skin tone and hair. ${order.style} style, wearing a ${order.outfit}, ${BG_PROMPT[bg] || BG_PROMPT['studio gray']}, soft studio lighting, sharp focus, head and shoulders portrait, photorealistic.`;
+  const form = buildCloudflareForm({ prompt, imageBuffer: small, seed: 1000 + i });
+  const res = await fetch(`https://api.cloudflare.com/client/v4/accounts/${process.env.CLOUDFLARE_ACCOUNT_ID}/ai/run/${CF_MODEL}`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${process.env.CLOUDFLARE_API_TOKEN}` },
+    body: form,
+  });
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (!res.ok) throw new Error(`Cloudflare error ${res.status}: ${buf.toString('utf8').slice(0,300)}`);
+  return parseCloudflareImage(res.headers.get('content-type'), buf);
 }
 
 async function triggerGeneration(order) {
-  // Idempotent: Stripe may deliver the webhook more than once.
-  if (['generating', 'ready'].includes(order.status) && parsePredictionIds(order).length) return order;
-  if (!replicateReady) {
-    console.log(`[generation] Order ${order.id} paid; Replicate not configured -> queued_for_generation`);
+  if (['generating','ready'].includes(order.status) && order.result_paths?.length) return order;
+  if (!cloudflareReady) {
+    console.log(`[generation] Order ${order.id} paid; Cloudflare not configured -> queued_for_generation`);
     return updateOrder(order.id, { status: 'queued_for_generation' });
   }
   if (!supabase) throw new Error('Supabase is required for generation (selfie storage).');
-
+  await updateOrder(order.id, { status: 'generating', error: null });
   const { data: files } = await supabase.storage.from('selfies').list(order.id);
   const selfiePaths = (files || []).map((f) => `${order.id}/${f.name}`).sort();
   if (!selfiePaths.length) throw new Error('No uploaded selfies found for this order.');
-
-  const chosen = BACKGROUND_MAP[order.background] || 'grey';
-  const backgrounds = [chosen, ...BACKGROUND_VARIATIONS.filter((b) => b !== chosen)];
-  const predictionIds = [];
+  const selfies = [];
+  for (const path of selfiePaths) {
+    const { data, error } = await supabase.storage.from('selfies').download(path);
+    if (error || !data) throw new Error('Could not download a selfie for generation.');
+    selfies.push(Buffer.from(await data.arrayBuffer()));
+  }
+  const backgrounds = [order.background, ...BG_VARIATIONS.filter((b) => b !== order.background)];
+  // Generate sequentially: free-tier friendly, avoids burst quota/rate errors.
+  const resultPaths = []; const errors = [];
   for (let i = 0; i < PACK_SIZE; i++) {
-    const { data } = await supabase.storage.from('selfies')
-      .createSignedUrl(selfiePaths[i % selfiePaths.length], 3600);
-    if (!data?.signedUrl) throw new Error('Could not sign a selfie URL for generation.');
-    const prediction = await createPrediction({
-      input_image: data.signedUrl,
-      background: backgrounds[i % backgrounds.length],
-      aspect_ratio: '4:5',
-      gender: 'none',
-    });
-    predictionIds.push(prediction.id);
-  }
-  return updateOrder(order.id, {
-    status: 'generating',
-    provider_prediction_id: JSON.stringify(predictionIds),
-    error: null,
-  });
-}
-
-async function pollGeneration(order) {
-  const predictionIds = parsePredictionIds(order);
-  if (order.status !== 'generating' || !predictionIds.length || !replicateReady) return order;
-  if (order.result_paths?.length) return order; // already copied to storage
-
-  const predictions = [];
-  for (const id of predictionIds) {
-    const res = await fetch(`https://api.replicate.com/v1/predictions/${id}`, {
-      headers: { Authorization: `Bearer ${process.env.REPLICATE_API_TOKEN}` },
-    });
-    if (!res.ok) return order; // transient; next poll retries
-    predictions.push(await res.json());
-  }
-  if (predictions.some((p) => !['succeeded', 'failed', 'canceled'].includes(p.status))) return order;
-
-  const succeeded = predictions.filter((p) => p.status === 'succeeded');
-  if (!succeeded.length) {
-    return updateOrder(order.id, {
-      status: 'failed',
-      error: predictions.find((p) => p.error)?.error || 'Generation failed',
-    });
-  }
-
-  const resultPaths = [];
-  for (const [i, prediction] of succeeded.entries()) {
-    const outputs = Array.isArray(prediction.output) ? prediction.output : [prediction.output].filter(Boolean);
-    for (const outputUrl of outputs) {
-      const img = await fetch(outputUrl);
-      if (!img.ok) throw new Error(`Could not download generated image (${img.status}).`);
-      const buf = Buffer.from(await img.arrayBuffer());
+    try {
+      const img = await generateOne(order, selfies[i % selfies.length], i, backgrounds);
       const filePath = `${order.id}/headshot-${resultPaths.length + 1}.png`;
       const { error } = await supabase.storage.from('results')
-        .upload(filePath, buf, { contentType: 'image/png', upsert: true });
+        .upload(filePath, img, { contentType: 'image/png', upsert: true });
       if (error) throw error;
       await supabase.from('results').insert({ order_id: order.id, storage_path: filePath });
       resultPaths.push(filePath);
-    }
+    } catch (e) { console.error('[generation]', i, e.message); errors.push(e.message); }
   }
-  // Partial success still delivers a pack; note failures without failing the order.
-  const failedCount = predictions.length - succeeded.length;
-  const readyOrder = await updateOrder(order.id, {
-    status: 'ready',
-    result_paths: resultPaths,
-    error: failedCount ? `${failedCount} of ${predictions.length} generations failed; delivered ${resultPaths.length}.` : null,
-  });
-  await sendReadyEmail(readyOrder);
-  return readyOrder;
+  if (!resultPaths.length) {
+    // Quota/failure: no paid fallback. Failed status exposes the retry button.
+    return updateOrder(order.id, { status: 'failed',
+      error: `Generation failed (free daily quota may be exhausted). Please retry later. ${errors[0] || ''}`.slice(0,500) });
+  }
+  const ready = await updateOrder(order.id, { status: 'ready', result_paths: resultPaths,
+    error: errors.length ? `${errors.length} of ${PACK_SIZE} generations failed; delivered ${resultPaths.length}.` : null });
+  await sendReadyEmail(ready);
+  return ready;
 }
 
 // ---------- Stripe webhook (raw body, must come before express.json) ----------
@@ -250,9 +208,11 @@ app.get('/api/health', (req, res) => {
     ok: true,
     supabase: Boolean(supabase),
     stripe: Boolean(stripe),
-    generation: replicateReady ? REPLICATE_MODEL : 'queued (Replicate not configured)',
+    generation: cloudflareReady ? CF_MODEL : 'queued (Cloudflare not configured)',
+    generationProvider: 'cloudflare',
+    cloudflareConfigured: cloudflareReady,
     packSize: PACK_SIZE,
-    demoMode: !supabase || !stripe || !replicateReady,
+    demoMode: !supabase || !stripe || !cloudflareReady,
     emailDelivery: Boolean(process.env.RESEND_API_KEY && process.env.EMAIL_FROM),
     priceCents: PRICE_CENTS,
   });
@@ -374,7 +334,7 @@ app.post('/api/orders/:id/retry', rateLimit(3, 60_000), async (req, res) => {
   const order = await getOrder(req.params.id);
   if (!order) return res.status(404).json({ error: 'Order not found.' });
   if (order.status !== 'failed' || !order.stripe_session_id) return res.status(409).json({ error: 'Only a failed paid order can be retried.' });
-  try { const o = await triggerGeneration({ ...order, status: 'paid', provider_prediction_id: null }); res.json({ status: o.status }); }
+  try { const o = await triggerGeneration({ ...order, status: 'paid', result_paths: [] }); res.json({ status: o.status }); }
   catch(e){ console.error('[retry]',e); res.status(500).json({ error: 'Retry failed. Please contact support.' }); }
 });
 
@@ -382,11 +342,10 @@ app.get('/api/orders/:id', rateLimit(120, 60_000), async (req, res) => {
   let order = await getOrder(req.params.id);
   if (!order) return res.status(404).json({ error: 'Order not found.' });
   try {
-    // Orders queued before Replicate was configured start once it is.
-    if (order.status === 'queued_for_generation' && replicateReady && order.stripe_session_id) order = await triggerGeneration(order);
-    if (!polling.has(order.id)) { polling.add(order.id);
-      try { order = await pollGeneration(order); }
-      finally { polling.delete(order.id); } }
+    // Orders queued before Cloudflare was configured start once it is.
+    if (order.status === 'queued_for_generation' && cloudflareReady && order.stripe_session_id && !polling.has(order.id)) {
+      polling.add(order.id);
+      try { order = await triggerGeneration(order); } finally { polling.delete(order.id); } }
   } catch (err) { console.error('[poll]', err); }
 
   let results = [];
@@ -408,7 +367,7 @@ app.get('/api/orders/:id', rateLimit(120, 60_000), async (req, res) => {
       created_at: order.created_at,
     },
     results,
-    generationConfigured: replicateReady,
+    generationConfigured: cloudflareReady,
   });
 });
 
@@ -425,6 +384,6 @@ app.use((err, req, res, next) => {
   res.status(400).json({ error: err.message || 'Bad request.' });
 });
 
-app.listen(PORT, () => {
-  console.log(`HeadshotProMax server on :${PORT} (supabase=${Boolean(supabase)}, stripe=${Boolean(stripe)}, generation=${replicateReady ? 'replicate' : 'queued'})`);
+if (process.argv[1] === fileURLToPath(import.meta.url)) app.listen(PORT, () => {
+  console.log(`HeadshotProMax server on :${PORT} (supabase=${Boolean(supabase)}, stripe=${Boolean(stripe)}, generation=${cloudflareReady ? 'cloudflare' : 'queued'})`);
 });

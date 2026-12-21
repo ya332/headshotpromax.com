@@ -16,8 +16,8 @@ services:
         value: "2000"
       - key: PACK_SIZE
         value: "8"
-      - key: REPLICATE_MODEL
-        value: flux-kontext-apps/professional-headshot
+      - key: CLOUDFLARE_MODEL
+        value: "@cf/black-forest-labs/flux-2-klein-4b"
       - key: SUPABASE_URL
         sync: false
       - key: SUPABASE_SERVICE_ROLE_KEY
@@ -26,7 +26,9 @@ services:
         sync: false
       - key: STRIPE_WEBHOOK_SECRET
         sync: false
-      - key: REPLICATE_API_TOKEN
+      - key: CLOUDFLARE_ACCOUNT_ID
+        sync: false
+      - key: CLOUDFLARE_API_TOKEN
         sync: false
       - key: RESEND_API_KEY
         sync: false

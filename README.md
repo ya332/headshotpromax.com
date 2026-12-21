@@ -4,7 +4,7 @@ Upload 6–12 selfies, pay **$20 once**, get professional AI headshots.
 
 **Stack:** React (Vite) frontend + Express API in one repo, deployed as a single
 Render web service. Supabase for Postgres + private Storage. Stripe Checkout for
-payment. Replicate for AI generation (provider is abstracted in `server/index.js`).
+payment. Cloudflare Workers AI (FLUX.2 [klein] 4B) for free AI generation.
 
 Without keys the app runs in **demo mode**: in-memory orders, simulated checkout,
 orders land in `queued_for_generation`. Nothing is faked — no results appear until
@@ -59,8 +59,8 @@ npm run dev            # Vite on :5173, proxies /api to :3001
 3. Set environment variables (from `.env.example`):
    `APP_URL=https://headshotpromax.com`, `SUPABASE_URL`,
    `SUPABASE_SERVICE_ROLE_KEY`, `STRIPE_SECRET_KEY`,
-   `STRIPE_WEBHOOK_SECRET`, `PRICE_CENTS=2000`, `REPLICATE_API_TOKEN`.
-   (`REPLICATE_MODEL` and `PACK_SIZE` default to the values in `render.yaml`.)
+   `STRIPE_WEBHOOK_SECRET`, `PRICE_CENTS=2000`, `CLOUDFLARE_ACCOUNT_ID`,
+   `CLOUDFLARE_API_TOKEN`. (`CLOUDFLARE_MODEL` and `PACK_SIZE` default in `render.yaml`.)
 4. Deploy. `GET /api/health` should report `supabase: true, stripe: true`.
 
 ## 4. Custom domain headshotpromax.com
@@ -73,23 +73,26 @@ npm run dev            # Vite on :5173, proxies /api to :3001
 4. Make sure `APP_URL=https://headshotpromax.com` and the Stripe webhook URL use
    the final domain.
 
-## 5. AI generation (Replicate)
+## 5. AI generation (Cloudflare Workers AI, free)
 
-Model: `flux-kontext-apps/professional-headshot` (FLUX Kontext app built for
-professional headshots). It takes one selfie per run
-(`input_image`, `background`, `aspect_ratio`), so the server creates
-`PACK_SIZE` (default 8) predictions across the customer's selfies and
-background variations, starting with the background they picked.
-At roughly $0.04/image that is about $0.32 of generation cost per $20 order.
+Model: `@cf/black-forest-labs/flux-2-klein-4b` (FLUX.2 [klein] 4B, image
+editing with identity preservation). Free tier: 10,000 neurons/day; one
+1024x1280 edit with one input image costs roughly 110 neurons, so about
+90 edits/day = ~11 orders of 8 headshots/day at $0. Beyond the free quota
+generation fails and the customer can retry later (retry button); there is
+no paid fallback provider.
 
-1. Create a Replicate account, copy your API token -> `REPLICATE_API_TOKEN`
-   in Render. That is the only generation key needed.
-2. Flow: Stripe webhook -> order `paid` -> 8 predictions created -> status
-   page polls `GET /api/orders/:id` -> finished images are copied into the
-   private `results` bucket -> customer downloads via signed URLs.
-   Partial failures still deliver the successful images.
-3. Until the token is set, paid orders sit in `queued_for_generation` —
-   safe, visible in the `orders` table, nothing lost.
+1. Create a Cloudflare account. Copy the Account ID (Workers & Pages page)
+   -> `CLOUDFLARE_ACCOUNT_ID` in Render.
+2. My Profile -> API Tokens -> create token with Workers AI permissions
+   -> `CLOUDFLARE_API_TOKEN` in Render.
+3. Flow: Stripe webhook -> order `paid` -> selfies downscaled to <512px
+   (model input limit, via sharp) -> 8 multipart edit calls across selfies
+   and background variations -> results copied to the private `results`
+   bucket -> customer downloads via signed URLs. Partial failures still
+   deliver the successful images; total failure sets `failed` + retry.
+4. Until both Cloudflare vars are set, paid orders sit in
+   `queued_for_generation` and start automatically once configured.
 
 ## API
 
