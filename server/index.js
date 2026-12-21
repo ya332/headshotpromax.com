@@ -263,6 +263,13 @@ app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), async
 app.use((req,res,next)=>{res.set({'X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','Referrer-Policy':'no-referrer','Permissions-Policy':'camera=(), microphone=(), geolocation=()'});next();});
 app.use(express.json({ limit: '64kb' }));
 
+app.get('/api/config', rateLimit(60, 60_000), (req, res) => {
+  res.json({
+    supabaseUrl: process.env.SUPABASE_URL || null,
+    supabaseAnonKey: process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || null,
+  });
+});
+
 app.get('/api/health', (req, res) => {
   res.json({
     ok: true,

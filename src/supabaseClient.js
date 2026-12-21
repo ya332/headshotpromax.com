@@ -1,14 +1,21 @@
 import { createClient } from '@supabase/supabase-js';
 
 // Browser Supabase client for Auth only (email/password sign up + login).
-// Uses the public anon key; all data access still goes through our API.
-// VITE_* vars are baked in at build time — set them in Render env and redeploy.
-const url = import.meta.env.VITE_SUPABASE_URL;
-const anonKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
+// Config is fetched at runtime from /api/config (public anon key only), so
+// no build-time env vars are needed.
+let clientPromise = null;
 
-export const authConfigured = Boolean(url && anonKey);
-export const supabase = authConfigured
-  ? createClient(url, anonKey, {
-      auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true },
-    })
-  : null;
+export function getSupabase() {
+  if (!clientPromise) {
+    clientPromise = fetch('/api/config')
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error('config'))))
+      .then(({ supabaseUrl, supabaseAnonKey }) => {
+        if (!supabaseUrl || !supabaseAnonKey) return null;
+        return createClient(supabaseUrl, supabaseAnonKey, {
+          auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true },
+        });
+      })
+      .catch(() => null);
+  }
+  return clientPromise;
+}

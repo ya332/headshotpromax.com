@@ -22,11 +22,8 @@ services:
         sync: false
       - key: SUPABASE_SERVICE_ROLE_KEY
         sync: false
-      # Browser auth; VITE_* are baked in at build time, so adding/changing
-      # them must trigger a rebuild (saving env vars in Render does).
-      - key: VITE_SUPABASE_URL
-        sync: false
-      - key: VITE_SUPABASE_ANON_KEY
+      # Browser auth public anon key, served at runtime via /api/config.
+      - key: SUPABASE_ANON_KEY
         sync: false
       - key: STRIPE_SECRET_KEY
         sync: false

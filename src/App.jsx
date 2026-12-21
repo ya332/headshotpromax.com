@@ -1,16 +1,26 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { supabase, authConfigured } from './supabaseClient.js';
+import { getSupabase } from './supabaseClient.js';
 
 function useAuth() {
   const [session, setSession] = useState(null);
-  const [authLoading, setAuthLoading] = useState(authConfigured);
+  const [supabase, setSupabase] = useState(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [authError, setAuthError] = useState(false);
   useEffect(() => {
-    if (!supabase) { setAuthLoading(false); return; }
-    supabase.auth.getSession().then(({ data }) => { setSession(data.session); setAuthLoading(false); });
-    const { data: sub } = supabase.auth.onAuthStateChange((_e, sess) => { setSession(sess); setAuthLoading(false); });
-    return () => sub.subscription.unsubscribe();
+    let unsub = null; let cancelled = false;
+    getSupabase().then(async (client) => {
+      if (cancelled) return;
+      if (!client) { setAuthError(true); setAuthLoading(false); return; }
+      setSupabase(client);
+      const { data } = await client.auth.getSession();
+      if (cancelled) return;
+      setSession(data.session); setAuthLoading(false);
+      const { data: sub } = client.auth.onAuthStateChange((_e, sess) => { setSession(sess); setAuthLoading(false); });
+      unsub = () => sub.subscription.unsubscribe();
+    });
+    return () => { cancelled = true; if (unsub) unsub(); };
   }, []);
-  return { session, user: session?.user || null, authLoading };
+  return { session, user: session?.user || null, authLoading, authError, supabase };
 }
 async function authHeaders(session) {
   return session?.access_token ? { Authorization: `Bearer ${session.access_token}` } : {};
@@ -68,21 +78,17 @@ function Logo() {
 export default function App() {
   const params = new URLSearchParams(window.location.search);
   const [orderId, setOrderId] = useState(params.get('order'));
-  const [health, setHealth] = useState(null);
   const [files, setFiles] = useState([]);
   const [email, setEmail] = useState('');
   const [style, setStyle] = useState('corporate');
   const [background, setBackground] = useState(BACKGROUNDS[0]);
   const [outfit, setOutfit] = useState(OUTFITS[0]);
   const [promoCode, setPromoCode] = useState('');
-  const { session, user } = useAuth();
+  const { session, user, supabase } = useAuth();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const fileInput = useRef(null);
 
-  useEffect(() => {
-    fetch('/api/health').then((r) => r.json()).then(setHealth).catch(() => setHealth({ demoMode: true }));
-  }, []);
   useEffect(() => { if (user?.email) setEmail(user.email); }, [user?.email]);
 
   const previews = useMemo(() => files.map((f) => URL.createObjectURL(f)), [files]);
@@ -150,11 +156,6 @@ export default function App() {
         </div>
       </header>
 
-      {health?.demoMode && (
-        <div className="demo-banner">
-          Demo mode: backend keys (Supabase / Stripe) aren't configured yet, so checkout is simulated and no payment is taken.
-        </div>
-      )}
 
       <section className="hero">
         <div className="hero-grid" aria-hidden="true">
@@ -333,9 +334,6 @@ function OrderStatus({ orderId, onReset }) {
           <>
             <p className="status-line">{STATUS_COPY[status] || status}</p>
             <p className="muted">Order for {data.order.email} · {data.order.style} · {data.order.background} · {data.order.outfit}</p>
-            {status === 'queued_for_generation' && !data.generationConfigured && (
-              <p className="demo-note">Generation provider isn't connected yet on this deployment, so your order is safely queued. Once the provider key is added, generation starts from this queue.</p>
-            )}
             {['generating', 'paid', 'queued_for_generation'].includes(status) && <div className="spinner" aria-label="Working" />}
             {status === 'failed' && <button className="btn btn-primary" onClick={async()=>{await fetch(`/api/orders/${orderId}/retry`,{method:'POST'});window.location.reload();}}>Retry generation</button>}
             {data.results?.length > 0 && (
@@ -380,10 +378,11 @@ function AuthPage() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const { user } = useAuth();
+  const { user, authLoading, authError, supabase } = useAuth();
 
   async function submit(e) {
     e.preventDefault(); setError(''); setNotice(''); setBusy(true);
+    if (!supabase) { setError('Login unavailable, try again.'); setBusy(false); return; }
     try {
       if (mode === 'signup') {
         const { data, error } = await supabase.auth.signUp({ email, password });
@@ -404,14 +403,15 @@ function AuthPage() {
       <header className="nav"><Logo /><a className="btn btn-ghost" href="/">Home</a></header>
       <main className="status-card auth-card">
         <h1>{mode === 'signup' ? 'Create your account' : 'Welcome back'}</h1>
-        {!authConfigured && <p className="demo-note">Login isn't configured yet on this deployment (VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY missing). You can still order without an account.</p>}
+        {authLoading && <p>Loading…</p>}
+        {!authLoading && authError && !user && <p className="notice-note">Login unavailable, try again.</p>}
         {user && <p className="status-line">Logged in as {user.email}</p>}
-        {authConfigured && !user && (
+        {!authLoading && !authError && !user && (
           <form className="auth-form" onSubmit={submit}>
             <label>Email<input type="email" required autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} /></label>
             <label>Password<input type="password" required minLength={6} autoComplete={mode === 'signup' ? 'new-password' : 'current-password'} value={password} onChange={(e) => setPassword(e.target.value)} /></label>
             {error && <p className="error">{error}</p>}
-            {notice && <p className="demo-note">{notice}</p>}
+            {notice && <p className="notice-note">{notice}</p>}
             <button className="btn btn-primary btn-lg btn-block" disabled={busy}>{busy ? 'Working…' : mode === 'signup' ? 'Sign up' : 'Log in'}</button>
           </form>
         )}
@@ -427,7 +427,7 @@ function AuthPage() {
 }
 
 function AdminPage() {
-  const { session, user, authLoading } = useAuth();
+  const { session, user, authLoading, authError } = useAuth();
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
@@ -456,9 +456,9 @@ function AdminPage() {
       </header>
       <main className="admin-card">
         <h1>Admin — creation logs</h1>
-        {!authConfigured && <p className="demo-note">Login isn't configured yet (VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY missing in Render, then redeploy).</p>}
-        {authConfigured && authLoading && <p>Checking session…</p>}
-        {authConfigured && !authLoading && !user && (
+        {authLoading && <p>Loading…</p>}
+        {!authLoading && authError && !user && <p className="notice-note">Login unavailable, try again.</p>}
+        {!authLoading && !authError && !user && (
           <><p>Log in with the admin account to see creation logs.</p>
           <a className="btn btn-primary btn-lg" href="/login?next=/admin">Log in</a></>
         )}

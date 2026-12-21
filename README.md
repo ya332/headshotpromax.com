@@ -98,7 +98,8 @@ no paid fallback provider.
 
 | Method | Route | Purpose |
 |---|---|---|
-| GET | `/api/health` | Config status (demo mode detection) |
+| GET | `/api/health` | Config status |
+| GET | `/api/config` | Public frontend config (Supabase URL + anon key) |
 | POST | `/api/orders` | Create order `{email, style, background, outfit}` |
 | POST | `/api/orders/:id/uploads` | Multipart `selfies` (3–12 images) → private bucket |
 | POST | `/api/orders/:id/checkout` | Stripe Checkout session ($20) → `{url}`; `{promoCode}` skips Stripe if it matches `PROMO_CODE` |
@@ -116,10 +117,10 @@ codes are rejected; when the env var is unset, promo checkout is disabled.
 ## Auth + admin logs
 
 Email/password sign up + login at `/login` (Supabase Auth, session persisted).
-Set `VITE_SUPABASE_URL` + `VITE_SUPABASE_ANON_KEY` in Render (Supabase
-Settings -> API -> anon public key) and redeploy — Vite bakes them in at
-build time. Without them the login page shows a not-configured notice and
-guest ordering still works. Supabase may require email confirmation on sign
+Set `SUPABASE_URL` + `SUPABASE_ANON_KEY` in Render (Supabase Settings ->
+API -> anon public key). The frontend fetches them at runtime from
+`/api/config`, so no rebuild is needed when they change. Guest ordering
+works without an account. Supabase may require email confirmation on sign
 up (Authentication -> Providers -> Email to change).
 
 Orders created while logged in are linked to the account (`user_id`) and use
