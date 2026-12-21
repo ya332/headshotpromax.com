@@ -101,16 +101,16 @@ no paid fallback provider.
 | GET | `/api/health` | Config status (demo mode detection) |
 | POST | `/api/orders` | Create order `{email, style, background, outfit}` |
 | POST | `/api/orders/:id/uploads` | Multipart `selfies` (3–12 images) → private bucket |
-| POST | `/api/orders/:id/checkout` | Stripe Checkout session ($20) → `{url}`; `{adminCode}` skips Stripe if it matches `ADMIN_ACCESS_CODE` |
+| POST | `/api/orders/:id/checkout` | Stripe Checkout session ($20) → `{url}`; `{promoCode}` skips Stripe if it matches `PROMO_CODE` |
 | POST | `/api/stripe/webhook` | Marks paid, triggers generation |
 | GET | `/api/orders/:id` | Status + signed result URLs when ready |
 
-## Admin free headshots
+## Promo free headshots
 
-Set `ADMIN_ACCESS_CODE` in Render (long random value; never commit it) to
-enable the optional "Admin code" field at checkout. A matching code skips
-Stripe, marks the order paid/admin ($0), and triggers generation. Wrong
-codes are rejected; when the env var is unset, admin checkout is disabled.
+Set `PROMO_CODE` in Render (long random value; never commit it) to
+enable the optional "Promo code" field at checkout. A matching code skips
+Stripe, marks the order paid/promo ($0), and triggers generation. Wrong
+codes are rejected; when the env var is unset, promo checkout is disabled.
 
 ## Notes / next steps
 

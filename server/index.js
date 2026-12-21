@@ -52,10 +52,10 @@ function rateLimit(max, windowMs) {
   };
 }
 const maskEmail = (e='') => { const [u,d]=e.split('@'); return d ? `${u.slice(0,2)}***@${d}` : '***'; };
-// Admin free checkout: enabled only when ADMIN_ACCESS_CODE is set in env.
+// Promo free checkout: enabled only when PROMO_CODE is set in env.
 // Constant-time compare; the code is never logged or stored.
-function isAdminCode(code) {
-  const expected = process.env.ADMIN_ACCESS_CODE;
+function isPromoCode(code) {
+  const expected = process.env.PROMO_CODE;
   if (!expected || typeof code !== 'string' || !code) return false;
   const a = crypto.createHash('sha256').update(code).digest();
   const b = crypto.createHash('sha256').update(expected).digest();
@@ -307,21 +307,21 @@ app.post('/api/orders/:id/checkout', rateLimit(5, 60_000), async (req, res) => {
   if (['paid', 'generating', 'ready'].includes(order.status)) {
     return res.status(409).json({ error: 'This order has already been paid.' });
   }
-  const adminCode = req.body?.adminCode;
-  if (adminCode != null && adminCode !== '') {
-    if (!isAdminCode(adminCode)) return res.status(403).json({ error: 'Invalid admin code.' });
-    // Skip Stripe: mark paid/admin (stripe_session_id marker enables retry/poll), generate free.
+  const promoCode = req.body?.promoCode;
+  if (promoCode != null && promoCode !== '') {
+    if (!isPromoCode(promoCode)) return res.status(403).json({ error: 'Invalid promo code.' });
+    // Skip Stripe: mark paid/promo (stripe_session_id marker enables retry/poll), generate free.
     try {
-      const paid = await updateOrder(order.id, { status: 'paid', amount_cents: 0, stripe_session_id: 'admin' });
+      const paid = await updateOrder(order.id, { status: 'paid', amount_cents: 0, stripe_session_id: 'promo' });
       // Fire generation without blocking the redirect; status page polls.
       triggerGeneration(paid).catch(async (err) => {
-        console.error('[admin] generation trigger failed', err);
+        console.error('[promo] generation trigger failed', err);
         await updateOrder(order.id, { status: 'queued_for_generation', error: String(err.message || err) }).catch(() => {});
       });
-      return res.json({ url: `${APP_URL}/?order=${order.id}&admin=1`, admin: true });
+      return res.json({ url: `${APP_URL}/?order=${order.id}&promo=1`, promo: true });
     } catch (err) {
-      console.error('[admin] checkout failed', err);
-      return res.status(500).json({ error: 'Could not start admin checkout.' });
+      console.error('[promo] checkout failed', err);
+      return res.status(500).json({ error: 'Could not start promo checkout.' });
     }
   }
   if (!stripe) {

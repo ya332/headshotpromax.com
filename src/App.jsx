@@ -58,7 +58,7 @@ export default function App() {
   const [style, setStyle] = useState('corporate');
   const [background, setBackground] = useState(BACKGROUNDS[0]);
   const [outfit, setOutfit] = useState(OUTFITS[0]);
-  const [adminCode, setAdminCode] = useState('');
+  const [promoCode, setPromoCode] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const fileInput = useRef(null);
@@ -96,7 +96,7 @@ export default function App() {
       const upRes = await fetch(`/api/orders/${order.id}/uploads`, { method: 'POST', body: form });
       if (!upRes.ok) throw new Error((await upRes.json()).error || 'Upload failed.');
 
-      const coRes = await fetch(`/api/orders/${order.id}/checkout`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(adminCode.trim() ? { adminCode: adminCode.trim() } : {}) });
+      const coRes = await fetch(`/api/orders/${order.id}/checkout`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(promoCode.trim() ? { promoCode: promoCode.trim() } : {}) });
       const { url, error: coError } = await coRes.json();
       if (!coRes.ok || !url) throw new Error(coError || 'Could not start checkout.');
       window.location.href = url;
@@ -216,8 +216,8 @@ export default function App() {
             <label>Email for delivery
               <input type="email" placeholder="you@example.com" value={email} onChange={(e) => setEmail(e.target.value)} />
             </label>
-            <label>Admin code (optional)
-              <input type="password" autoComplete="off" placeholder="Leave blank unless you have one" value={adminCode} onChange={(e) => setAdminCode(e.target.value)} />
+            <label>Promo code (optional)
+              <input type="password" autoComplete="off" placeholder="Leave blank unless you have one" value={promoCode} onChange={(e) => setPromoCode(e.target.value)} />
             </label>
           </div>
 
