@@ -183,12 +183,16 @@ const BG_PROMPT = {
   'warm beige':'warm beige studio backdrop'};
 const BG_VARIATIONS = Object.keys(BG_PROMPT);
 
-export function buildCloudflareForm({ prompt, imageBuffer, seed }) {
+export function buildCloudflareForm({ prompt, imageBuffer, imageBuffers, seed, guidance }) {
   const form = new FormData();
   form.append('prompt', prompt);
-  form.append('input_image_0', new Blob([imageBuffer], { type: 'image/jpeg' }), 'selfie.jpg');
+  const buffers = (imageBuffers && imageBuffers.length ? imageBuffers : [imageBuffer]).slice(0, 4);
+  buffers.forEach((buf, idx) => {
+    form.append(`input_image_${idx}`, new Blob([buf], { type: 'image/jpeg' }), `selfie-${idx}.jpg`);
+  });
   form.append('width', '1024'); form.append('height', '1280'); // 4:5 portrait
   if (seed != null) form.append('seed', String(seed));
+  if (guidance != null) form.append('guidance', String(guidance));
   return form;
 }
 export function parseCloudflareImage(contentType, buffer) {
@@ -200,12 +204,16 @@ export function parseCloudflareImage(contentType, buffer) {
   return Buffer.from(b64.replace(/^data:image\/\w+;base64,/, ''), 'base64');
 }
 
-async function generateOne(order, selfieBuffer, i, backgrounds) {
-  const small = await sharp(selfieBuffer).rotate()
-    .resize(511, 511, { fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 90 }).toBuffer();
+async function generateOne(order, selfieBuffers, i, backgrounds) {
+  const refs = Array.isArray(selfieBuffers) ? selfieBuffers.slice(0, 4) : [selfieBuffers];
+  const smallRefs = [];
+  for (const buf of refs) {
+    smallRefs.push(await sharp(buf).rotate()
+      .resize(511, 511, { fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 90 }).toBuffer());
+  }
   const bg = backgrounds[i % backgrounds.length];
-  const prompt = `Transform this selfie into a professional headshot of the same person, preserving their exact facial identity, age, skin tone and hair. ${order.style} style, wearing a ${order.outfit}, ${BG_PROMPT[bg] || BG_PROMPT['studio gray']}, soft studio lighting, sharp focus, head and shoulders portrait, photorealistic.`;
-  const form = buildCloudflareForm({ prompt, imageBuffer: small, seed: 1000 + i });
+  const prompt = `Professional headshot photograph of the exact same person shown in all reference images. Keep their face, facial features, hair, age and skin tone completely unchanged and recognizable as the same individual. Only change the background to a ${BG_PROMPT[bg] || BG_PROMPT['studio gray']}, change the outfit to a ${order.outfit}, and use soft studio lighting. ${order.style} style, head and shoulders portrait, sharp focus, photorealistic, do not beautify or alter the face.`;
+  const form = buildCloudflareForm({ prompt, imageBuffers: smallRefs, seed: 1000 + i, guidance: 3.5 });
   const res = await fetch(`https://api.cloudflare.com/client/v4/accounts/${process.env.CLOUDFLARE_ACCOUNT_ID}/ai/run/${CF_MODEL}`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${process.env.CLOUDFLARE_API_TOKEN}` },
@@ -239,7 +247,7 @@ async function triggerGeneration(order) {
   const resultPaths = []; const errors = [];
   for (let i = 0; i < PACK_SIZE; i++) {
     try {
-      const img = await generateOne(order, selfies[i % selfies.length], i, backgrounds);
+      const img = await generateOne(order, selfies.slice(0, 4), i, backgrounds);
       const filePath = `${order.id}/headshot-${resultPaths.length + 1}.png`;
       const { error } = await supabase.storage.from('results')
         .upload(filePath, img, { contentType: 'image/png', upsert: true });
