@@ -40,8 +40,9 @@ h2 { text-align: center; font-size: clamp(1.9rem, 4vw, 2.75rem); font-weight: 80
 @media (max-width: 760px) { .nav-links { display: none; } }
 
 .btn {
-  display: inline-block; border: 0; cursor: pointer; font: inherit; font-weight: 700;
-  border-radius: 999px; padding: .7rem 1.5rem; text-align: center;
+  display: inline-flex; align-items: center; justify-content: center; gap: .4rem;
+  border: 0; cursor: pointer; font: inherit; font-weight: 700; line-height: 1;
+  white-space: nowrap; border-radius: 999px; padding: .7rem 1.5rem; text-align: center;
   transition: transform .15s ease, box-shadow .15s ease, background .15s ease;
 }
 .btn:hover { transform: translateY(-1px); }
@@ -209,7 +210,16 @@ details p { color: var(--muted); line-height: 1.6; }
 }
 
 /* Auth + admin */
-.nav-auth { display: flex; align-items: center; gap: .6rem; }
+.nav-auth { display: flex; align-items: center; gap: .6rem; flex: none; }
+.nav .btn { height: 44px; padding: 0 1.15rem; font-size: .95rem; flex: none; }
+.logo { white-space: nowrap; flex: none; }
+@media (max-width: 560px) {
+  .nav { gap: .5rem; padding: .7rem .75rem; }
+  .logo { font-size: 1.02rem; gap: .35rem; }
+  .logo svg { width: 24px; height: 24px; }
+  .nav-auth { gap: .45rem; }
+  .nav .btn { height: 40px; padding: 0 .85rem; font-size: .88rem; }
+}
 .nav-email { font-weight: 600; color: var(--muted); font-size: .92rem; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @media (max-width: 640px) { .nav-email { display: none; } }
 .link { color: var(--blue-dark); font-weight: 700; }
