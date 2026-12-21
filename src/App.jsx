@@ -132,12 +132,13 @@ export default function App() {
           {Array.from({ length: 40 }, (_, i) => <PortraitTile key={i} i={i} />)}
         </div>
         <div className="hero-card">
+          <p className="eyebrow">8 AI headshots · $20 · No studio</p>
           <h1>Professional headshots without a studio.</h1>
           <p className="hero-sub">The AI headshot generator for people who'd rather be working.</p>
-          <p>Upload a few selfies from home and get studio-quality headshots for LinkedIn, your company page, or your next big role.</p>
+          <p>Upload a few selfies from home and get <strong>8 studio-quality headshots</strong> for LinkedIn, your company page, or your next big role.</p>
           <ul className="hero-checks">
             <li>✓ Ready in about 30 minutes</li>
-            <li>✓ One pack, $20 — no subscription</li>
+            <li>✓ 8 headshots for $20 — no subscription</li>
             <li>✓ Multiple styles &amp; backgrounds</li>
           </ul>
           <div className="hero-ctas">
@@ -153,7 +154,7 @@ export default function App() {
           <div className="step"><span>1</span><h3>Upload 6–12 selfies</h3><p>Clear, recent photos of just you. Different angles and expressions help.</p></div>
           <div className="step"><span>2</span><h3>Pick your look</h3><p>Choose a style, background, and outfit — corporate to creative.</p></div>
           <div className="step"><span>3</span><h3>Pay $20 once</h3><p>Secure checkout with Stripe. No subscription, no surprise renewals.</p></div>
-          <div className="step"><span>4</span><h3>Download your pack</h3><p>Your headshots appear in your gallery, ready to download in high resolution.</p></div>
+          <div className="step"><span>4</span><h3>Download your 8 headshots</h3><p>Your 8 headshots appear in your gallery, ready to download in high resolution.</p></div>
         </div>
       </section>
 
@@ -229,7 +230,7 @@ export default function App() {
         <div className="price-card">
           <p className="price">$20<span> one-time</span></p>
           <ul>
-            <li>✓ Pack of professional AI headshots</li>
+            <li>✓ Pack of 8 professional AI headshots</li>
             <li>✓ Your chosen style, background &amp; outfit</li>
             <li>✓ High-resolution downloads</li>
             <li>✓ No subscription, ever</li>
@@ -242,7 +243,7 @@ export default function App() {
         <h2>FAQ</h2>
         <details><summary>What photos should I upload?</summary><p>6–12 clear, recent selfies of only you, with your face fully visible in good light. Avoid sunglasses, hats, heavy filters, and group photos.</p></details>
         <details><summary>How long does it take?</summary><p>Typically about 30 minutes after payment. You'll get a gallery link to download your headshots.</p></details>
-        <details><summary>Is it really just $20?</summary><p>Yes — one pack, one payment, no subscription or auto-renewal.</p></details>
+        <details><summary>Is it really just $20?</summary><p>Yes — 8 headshots, one $20 payment, no subscription or auto-renewal.</p></details>
         <details><summary>What happens to my photos?</summary><p>Uploads are stored in a private bucket and used only to generate your headshots. Results are delivered through private, expiring download links.</p></details>
       </section>
 
@@ -332,7 +333,7 @@ function LegalPage({ kind }) {
         <p>We collect your email and the selfies you upload only to create and deliver your headshots. Photos are stored in a private bucket, sent to our AI generation provider (Replicate) to produce your pack, and results are delivered through private, expiring links. Payment is processed by Stripe; we never see your card number.</p>
         <p>We do not sell your photos or use them to train models. To request deletion of your photos and results, contact support with your order link. Keep that link private — anyone with it can view your gallery.</p>
       </> : <>
-        <p>HeadshotProMax provides a pack of AI-generated headshots for a one-time $20 payment. No subscription. AI results vary and may not be a perfect likeness; if generation fails entirely, contact support for a retry or refund.</p>
+        <p>HeadshotProMax provides a pack of 8 AI-generated headshots for a one-time $20 payment. No subscription. AI results vary and may not be a perfect likeness; if generation fails entirely, contact support for a retry or refund.</p>
         <p>Only upload photos of yourself, or photos you have permission to use. You receive a license to use your generated headshots for personal and professional purposes.</p>
       </>}
     </main></div>
