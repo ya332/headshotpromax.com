@@ -6,13 +6,16 @@ HeadshotPro uses: train a small adapter on the customer's selfies
 This is what makes the face actually match; prompt-only editing
 (Cloudflare FLUX klein fallback) drifts.
 
-- GPU: **L4 (24 GB)** — cheapest Modal GPU that fits SDXL LoRA training.
-  ~$0.74/GPU-hour (Modal rate card, Dec 2026) + small CPU/memory.
-- Estimated runtime per order: ~12–25 min (train ~10–18 min at 900 steps
-  with cached latents, generate 8 × 30 steps ~2–4 min, plus cold start).
-- Estimated cost per order: **~$0.20–0.40**. Modal Starter includes
-  **$30/month free credits** → roughly **75–150 orders/month free**,
-  then ~$0.20–0.40/order against the $20 price.
+- GPU: **T4 (16 GB)** — L4 requires a payment method on Modal; T4 runs
+  on the no-card tier. SDXL LoRA fits at 768px training res, fp16
+  (T4 has no bf16), batch 1, gradient checkpointing, cached latents,
+  fp16-fix VAE. ~$0.59/GPU-hour (Modal rate card, Dec 2026).
+- Estimated runtime per order: ~25–45 min (T4 is slower than L4;
+  train 900 steps at 768px, generate 8 × 30 steps at 768×1024,
+  plus cold start / first-run weight download).
+- Estimated cost per order: **~$0.30–0.50**. Without a payment method
+  only **$1/month** of the $30 Starter credits is unlocked (~2 orders);
+  adding a card unlocks the full $30/month (~60–100 orders free).
 - Base model: `stabilityai/stable-diffusion-xl-base-1.0`,
   CreativeML Open RAIL++-M license — commercial use allowed; the
   Attachment A use restrictions must be passed on to users in the

@@ -4,7 +4,7 @@ HeadshotProMax — Modal LoRA pipeline (DreamBooth-style, per customer).
 Flow:
   Render server POSTs to the `submit` web endpoint with short-lived signed
   selfie URLs + a callback URL. We spawn the GPU job and return immediately.
-  The GPU job (L4, 24 GB) trains a small LoRA on the customer's selfies
+  The GPU job (T4, 16 GB — no payment method needed) trains a small LoRA on the customer's selfies
   (~900 steps, SDXL base), generates the headshot pack, POSTs the images
   (base64 JPEG) to the Render callback, then deletes all training data.
   The LoRA itself is never persisted — it lives in the container tmp dir
@@ -31,7 +31,7 @@ BASE_MODEL = os.environ.get("BASE_MODEL", "stabilityai/stable-diffusion-xl-base-
 TRIGGER = "sks"  # rare token bound to the customer's face during training
 TRAIN_STEPS = int(os.environ.get("TRAIN_STEPS", "900"))
 LORA_RANK = 16
-RESOLUTION = 1024
+RESOLUTION = 768  # training res; 1024 OOMs SDXL LoRA on a 16 GB T4
 
 app = modal.App(APP_NAME)
 
@@ -53,7 +53,8 @@ image = (
         "requests==2.32.3",
         "fastapi[standard]==0.115.6",
     )
-    .env({"HF_HOME": "/cache/huggingface", "TOKENIZERS_PARALLELISM": "false"})
+    .env({"HF_HOME": "/cache/huggingface", "TOKENIZERS_PARALLELISM": "false",
+          "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"})
 )
 
 # Shared secret with the Render server (header X-Webhook-Secret both ways).
@@ -133,17 +134,23 @@ def _download_selfies(urls, dest_dir):
 
 def _train_lora(selfie_paths, out_dir):
     """DreamBooth LoRA on SDXL UNet. Latents + text embeddings are cached
-    up front, so each step is just UNet forward/backward — fast on an L4."""
+    up front, so each step is just UNet forward/backward (batch 1,
+    gradient checkpointing) — fits a 16 GB T4."""
     import torch
     import torch.nn.functional as F
-    from diffusers import DDPMScheduler, StableDiffusionXLPipeline
+    from diffusers import AutoencoderKL, DDPMScheduler, StableDiffusionXLPipeline
     from peft import LoraConfig
     from PIL import Image
 
     device = "cuda"
-    dtype = torch.bfloat16
+    dtype = torch.float16  # T4 (Turing) has no bf16; fp16 only
+    # Stock SDXL VAE overflows in fp16 (NaN latents / black images);
+    # the fp16-fix VAE is the standard drop-in replacement.
+    vae = AutoencoderKL.from_pretrained(
+        "madebyollin/sdxl-vae-fp16-fix", torch_dtype=dtype
+    )
     pipe = StableDiffusionXLPipeline.from_pretrained(
-        BASE_MODEL, torch_dtype=dtype, variant="fp16", use_safetensors=True
+        BASE_MODEL, vae=vae, torch_dtype=dtype, variant="fp16", use_safetensors=True
     )
     vae, text_encoder, text_encoder_2 = pipe.vae, pipe.text_encoder, pipe.text_encoder_2
     tokenizer, tokenizer_2, unet = pipe.tokenizer, pipe.tokenizer_2, pipe.unet
@@ -211,11 +218,16 @@ def _train_lora(selfie_paths, out_dir):
 
 def _generate(lora_dir, style, background, outfit, pack_size):
     import torch
-    from diffusers import StableDiffusionXLPipeline
+    from diffusers import AutoencoderKL, StableDiffusionXLPipeline
 
+    vae = AutoencoderKL.from_pretrained(
+        "madebyollin/sdxl-vae-fp16-fix", torch_dtype=torch.float16
+    )
     pipe = StableDiffusionXLPipeline.from_pretrained(
-        BASE_MODEL, torch_dtype=torch.bfloat16, variant="fp16", use_safetensors=True
+        BASE_MODEL, vae=vae, torch_dtype=torch.float16, variant="fp16",
+        use_safetensors=True,
     ).to("cuda")
+    pipe.enable_vae_tiling()  # keep decode activations inside 16 GB
     pipe.load_lora_weights(lora_dir)
     pipe.set_adapters(["default_0"], adapter_weights=[0.9])
     backgrounds = [background] + [b for b in BG_PROMPT if b != background]
@@ -228,7 +240,7 @@ def _generate(lora_dir, style, background, outfit, pack_size):
             "natural expression, soft studio lighting, photorealistic, "
             "natural skin texture, sharp focus, 85mm portrait lens"
         )
-        img = pipe(prompt, negative_prompt=NEGATIVE, width=832, height=1216,
+        img = pipe(prompt, negative_prompt=NEGATIVE, width=768, height=1024,
                    num_inference_steps=30, guidance_scale=6.0,
                    generator=torch.Generator("cuda").manual_seed(1000 + i)).images[0]
         buf = io.BytesIO()
@@ -258,7 +270,7 @@ def _callback(callback_url, payload):
 
 @app.function(
     image=image,
-    gpu="L4",  # 24 GB, cheapest Modal GPU that fits SDXL LoRA training
+    gpu="T4",  # 16 GB; L4 requires a payment method on Modal, T4 does not
     secrets=[secret],
     volumes={"/cache": hf_cache},
     timeout=3600,
