@@ -186,7 +186,7 @@ export default function App() {
           <div className="step"><span>1</span><h3>Upload 3–12 selfies</h3><p>Clear, recent photos of just you. Different angles and expressions help.</p></div>
           <div className="step"><span>2</span><h3>Pick your look</h3><p>Choose a style, background, and outfit — corporate to creative.</p></div>
           <div className="step"><span>3</span><h3>Pay $20 once</h3><p>Secure checkout with Stripe. No subscription, no surprise renewals.</p></div>
-          <div className="step"><span>4</span><h3>Download your 8 headshots</h3><p>Your 8 headshots appear in your gallery, ready to download in high resolution.</p></div>
+          <div className="step"><span>4</span><h3>Close the tab, come back later</h3><p>After checkout you can close your browser — generation takes 15–30 minutes on our servers. Your 8 headshots appear in My creations, and we'll email you when they're ready.</p></div>
         </div>
       </section>
 
@@ -253,7 +253,7 @@ export default function App() {
             {busy && <span className="btn-spinner" aria-hidden="true" />}
             <span role="status">{phase === 'creating' ? 'Creating order…' : phase === 'uploading' ? `Uploading ${files.length} selfies…` : phase === 'checkout' ? 'Starting checkout…' : user ? 'Continue to checkout — $20' : 'Log in to continue'}</span>
           </button>
-          {busy && <p className="muted center">Hang tight — don't close this tab.</p>}
+          {busy && <p className="muted center" role="status">⏳ Hang tight — <strong>don't close this tab while uploading.</strong> Once checkout finishes, you can close it.</p>}
           <p className="muted center">Your photos are stored privately and only used to generate your headshots.</p>
         </div>
       </section>
@@ -275,7 +275,7 @@ export default function App() {
       <section id="faq" className="section">
         <h2>FAQ</h2>
         <details><summary>What photos should I upload?</summary><p>3–12 clear, recent selfies of only you, with your face fully visible in good light. Avoid sunglasses, hats, heavy filters, and group photos.</p></details>
-        <details><summary>How long does it take?</summary><p>Typically about 30 minutes after payment. You'll get a gallery link to download your headshots.</p></details>
+        <details><summary>How long does it take? Can I close the tab?</summary><p>Don't close the tab while your selfies are uploading. After checkout, yes — close it. Generation runs on our servers and usually takes 15–30 minutes; your headshots will appear in My creations and we'll email you when they're ready.</p></details>
         <details><summary>Is it really just $20?</summary><p>Yes — 8 headshots, one $20 payment, no subscription or auto-renewal.</p></details>
         <details><summary>What happens to my photos?</summary><p>Uploads are stored in a private bucket and used only to generate your headshots. Results are delivered through private, expiring download links.</p></details>
       </section>
@@ -294,9 +294,9 @@ const STATUS_COPY = {
   created: 'Order created — waiting for your photos.',
   uploaded: 'Photos received — waiting for checkout.',
   checkout_started: 'Checkout started — complete payment to begin.',
-  paid: 'Payment confirmed — your headshots are next in line.',
-  queued_for_generation: 'Payment confirmed. Your order is queued for generation.',
-  generating: 'Training a model on your photos and generating your headshots… this usually takes 15–30 minutes. You can close this tab — check My creations later.',
+  paid: 'Payment confirmed — your headshots are next in line. You can close this tab now — results will appear in My creations and we\'ll email you when they\'re ready.',
+  queued_for_generation: 'Payment confirmed — your order is queued. You can close this tab now — it takes 15–30 minutes, and results will appear in My creations / by email.',
+  generating: 'Generating your headshots on our servers… this usually takes 15–30 minutes. ✅ You can close this tab now — results will appear in My creations and we\'ll email you when they\'re ready.',
   ready: 'Your headshots are ready!',
   failed: 'Something went wrong during generation. Contact support and we will make it right.',
 };
@@ -334,7 +334,7 @@ function OrderStatus({ orderId, onReset }) {
           <>
             <p className="status-line">{STATUS_COPY[status] || status}</p>
             <p className="muted">Order for {data.order.email} · {data.order.style} · {data.order.background} · {data.order.outfit}</p>
-            {['generating', 'paid', 'queued_for_generation'].includes(status) && <div className="spinner" aria-label="Working" />}
+            {['generating', 'paid', 'queued_for_generation'].includes(status) && <><div className="spinner" aria-label="Working" /><p className="notice-note">✅ <strong>You can close this tab now.</strong> Generation runs on our servers (15–30 minutes) — find your headshots later in <a className="link" href="/my">My creations</a>, or wait for our email.</p></>}
             {status === 'failed' && <button className="btn btn-primary" onClick={async()=>{await fetch(`/api/orders/${orderId}/retry`,{method:'POST'});window.location.reload();}}>Retry generation</button>}
             {data.results?.length > 0 && (
               <div className="gallery">
@@ -453,6 +453,7 @@ function MyCreationsPage() {
       </header>
       <main className="admin-card">
         <h1>My creations</h1>
+        <p className="muted">Orders keep generating on our servers even if you close your browser — check back here in 15–30 minutes, or wait for our email.</p>
         {authLoading && <p>Loading…</p>}
         {!authLoading && authError && !user && <p className="notice-note">Login unavailable, try again.</p>}
         {!authLoading && !authError && !user && (
