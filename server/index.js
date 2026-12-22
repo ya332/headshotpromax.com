@@ -233,8 +233,11 @@ async function generateOne(order, selfieBuffers, i, backgrounds) {
       .resize(511, 511, { fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 90 }).toBuffer());
   }
   const bg = backgrounds[i % backgrounds.length];
-  const prompt = `Professional headshot photograph of the exact same person shown in all reference images. Keep their face, facial features, hair, age and skin tone completely unchanged and recognizable as the same individual. Only change the background to a ${BG_PROMPT[bg] || BG_PROMPT['studio gray']}, change the outfit to a ${order.outfit}, and use soft studio lighting. ${order.style} style, head and shoulders portrait, sharp focus, photorealistic, do not beautify or alter the face.`;
-  const form = buildCloudflareForm({ prompt, imageBuffers: smallRefs, seed: 1000 + i, guidance: 3.5 });
+  // Edit-only prompt: identity preservation beats style. Lower guidance (2.5)
+  // keeps the model closer to the reference selfies instead of inventing a
+  // new, beautified person.
+  const prompt = `Edit the reference photos into a professional headshot. This is a photo edit of the exact same person, not a new person and not a lookalike. Preserve their identity exactly: same face shape, eyes, eyebrows, nose, mouth, ears, jawline, beard shape, beard color and density, hairline, hairstyle, hair color, skin tone, skin texture, age and body build. Keep the same head angle and a natural expression. Do not beautify, do not slim the face or body, do not smooth or airbrush the skin, do not change the age, do not make them look like a model or a different individual. Change ONLY these three things: replace the background with a ${BG_PROMPT[bg] || BG_PROMPT['studio gray']}, replace the outfit with a ${order.outfit}, and use soft, even studio lighting. ${order.style} style, head and shoulders portrait, photorealistic, natural skin texture, sharp focus.`;
+  const form = buildCloudflareForm({ prompt, imageBuffers: smallRefs, seed: 1000 + i, guidance: 2.5 });
   const res = await fetch(`https://api.cloudflare.com/client/v4/accounts/${process.env.CLOUDFLARE_ACCOUNT_ID}/ai/run/${CF_MODEL}`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${process.env.CLOUDFLARE_API_TOKEN}` },

@@ -83,7 +83,8 @@ export default function App() {
   const [background, setBackground] = useState(BACKGROUNDS[0]);
   const [outfit, setOutfit] = useState(OUTFITS[0]);
   const { session, user, supabase } = useAuth();
-  const [busy, setBusy] = useState(false);
+  const [phase, setPhase] = useState(''); // '' | 'creating' | 'uploading' | 'checkout'
+  const busy = phase !== '';
   const [error, setError] = useState('');
   const fileInput = useRef(null);
 
@@ -98,10 +99,11 @@ export default function App() {
   }
 
   async function startCheckout() {
+    if (busy) return;
     setError('');
     if (files.length < 3) return setError('Please upload at least 3 selfies (3–12 works best).');
     if (!user) { window.location.href = '/login?next=/#start'; return; }
-    setBusy(true);
+    setPhase('creating');
     try {
       const orderRes = await fetch('/api/orders', {
         method: 'POST',
@@ -111,18 +113,20 @@ export default function App() {
       const { order, error: orderError } = await orderRes.json();
       if (!orderRes.ok) throw new Error(orderError || 'Could not create order.');
 
+      setPhase('uploading');
       const form = new FormData();
       files.forEach((f) => form.append('selfies', f));
       const upRes = await fetch(`/api/orders/${order.id}/uploads`, { method: 'POST', body: form });
       if (!upRes.ok) throw new Error((await upRes.json()).error || 'Upload failed.');
 
+      setPhase('checkout');
       const coRes = await fetch(`/api/orders/${order.id}/checkout`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(await authHeaders(session)) }, body: '{}' });
       const { url, error: coError } = await coRes.json();
       if (!coRes.ok || !url) throw new Error(coError || 'Could not start checkout.');
       window.location.href = url;
     } catch (err) {
       setError(err.message);
-      setBusy(false);
+      setPhase('');
     }
   }
 
@@ -203,12 +207,13 @@ export default function App() {
         <h2>Create your headshots</h2>
         <div className="builder">
           <div
-            className="dropzone"
-            onClick={() => fileInput.current?.click()}
+            className={`dropzone ${busy ? 'dropzone-busy' : ''}`}
+            aria-disabled={busy}
+            onClick={() => { if (!busy) fileInput.current?.click(); }}
             onDragOver={(e) => e.preventDefault()}
-            onDrop={(e) => { e.preventDefault(); setFiles((p) => [...p, ...[...e.dataTransfer.files].filter((f) => f.type.startsWith('image/'))].slice(0, 12)); }}
+            onDrop={(e) => { e.preventDefault(); if (!busy) setFiles((p) => [...p, ...[...e.dataTransfer.files].filter((f) => f.type.startsWith('image/'))].slice(0, 12)); }}
           >
-            <input ref={fileInput} type="file" accept="image/*" multiple hidden onChange={onPick} />
+            <input ref={fileInput} type="file" accept="image/*" multiple hidden disabled={busy} onChange={onPick} />
             <p className="drop-title">Drop your selfies here, or click to browse</p>
             <p>3–12 photos · JPG, PNG or WebP · just you, face visible, good light</p>
             <p className={files.length >= 3 ? 'ok' : 'muted'}>{files.length} / 12 uploaded{files.length >= 3 ? ' — ready ✓' : ` — add ${3 - files.length} more`}</p>
@@ -218,7 +223,7 @@ export default function App() {
               {previews.map((src, i) => (
                 <div key={i} className="preview">
                   <img src={src} alt={`Selfie ${i + 1}`} />
-                  <button aria-label="Remove photo" onClick={() => setFiles(files.filter((_, j) => j !== i))}>×</button>
+                  <button aria-label="Remove photo" disabled={busy} onClick={() => setFiles(files.filter((_, j) => j !== i))}>×</button>
                 </div>
               ))}
             </div>
@@ -226,17 +231,17 @@ export default function App() {
 
           <div className="options-grid">
             <label>Style
-              <select value={style} onChange={(e) => setStyle(e.target.value)}>
+              <select value={style} disabled={busy} onChange={(e) => setStyle(e.target.value)}>
                 {STYLES.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
               </select>
             </label>
             <label>Background
-              <select value={background} onChange={(e) => setBackground(e.target.value)}>
+              <select value={background} disabled={busy} onChange={(e) => setBackground(e.target.value)}>
                 {BACKGROUNDS.map((b) => <option key={b}>{b}</option>)}
               </select>
             </label>
             <label>Outfit
-              <select value={outfit} onChange={(e) => setOutfit(e.target.value)}>
+              <select value={outfit} disabled={busy} onChange={(e) => setOutfit(e.target.value)}>
                 {OUTFITS.map((o) => <option key={o}>{o}</option>)}
               </select>
             </label>
@@ -244,9 +249,11 @@ export default function App() {
 
           {!user && <p className="notice-note">Log in to create your headshots — your creations are saved to your account. <a className="link" href="/login?next=/#start">Log in</a> · <a className="link" href="/login?mode=signup">Create account</a></p>}
           {error && <p className="error">{error}</p>}
-          <button className="btn btn-primary btn-lg btn-block" disabled={busy} onClick={startCheckout}>
-            {busy ? 'Uploading…' : user ? 'Continue to checkout — $20' : 'Log in to continue'}
+          <button className="btn btn-primary btn-lg btn-block" disabled={busy} aria-busy={busy} onClick={startCheckout}>
+            {busy && <span className="btn-spinner" aria-hidden="true" />}
+            <span role="status">{phase === 'creating' ? 'Creating order…' : phase === 'uploading' ? `Uploading ${files.length} selfies…` : phase === 'checkout' ? 'Starting checkout…' : user ? 'Continue to checkout — $20' : 'Log in to continue'}</span>
           </button>
+          {busy && <p className="muted center">Hang tight — don't close this tab.</p>}
           <p className="muted center">Your photos are stored privately and only used to generate your headshots.</p>
         </div>
       </section>
