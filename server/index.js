@@ -34,8 +34,12 @@ const cloudflareReady = Boolean(process.env.CLOUDFLARE_ACCOUNT_ID && process.env
 // sent both ways. MODAL_TOKEN_ID/SECRET are optional Modal proxy-auth
 // headers, only needed if the endpoint is deployed with proxy auth on.
 const modalReady = Boolean(process.env.MODAL_ENDPOINT_URL && process.env.MODAL_WEBHOOK_SECRET);
-const generationReady = modalReady || cloudflareReady;
-const generationProvider = modalReady ? 'modal' : cloudflareReady ? 'cloudflare' : 'none';
+// Kaggle LoRA pipeline (kaggle_app/): free T4 GPU kernels pushed per order
+// via the Kaggle API. Preferred after Modal, before Cloudflare fallback.
+const kaggleReady = Boolean(process.env.KAGGLE_USERNAME && process.env.KAGGLE_KEY &&
+  (process.env.KAGGLE_WEBHOOK_SECRET || process.env.MODAL_WEBHOOK_SECRET));
+const generationReady = modalReady || kaggleReady || cloudflareReady;
+const generationProvider = modalReady ? 'modal' : kaggleReady ? 'kaggle' : cloudflareReady ? 'cloudflare' : 'none';
 
 // In-memory fallback so the app runs in demo mode before keys are configured.
 // Orders here vanish on restart; production must set Supabase env vars.
@@ -147,6 +151,7 @@ function hydrateOrder(row) {
     checkout_kind: meta.checkout_kind || (isAdminMarker(row.stripe_session_id) ? 'admin' : null),
     generation_provider: meta.generation_provider || null,
     modal_job_id: meta.modal_job_id || null,
+    kaggle_kernel: meta.kaggle_kernel || null,
     status: meta.app_status || row.status };
 }
 function toDbOrder(order) {
@@ -154,11 +159,13 @@ function toDbOrder(order) {
   delete payload.checkout_kind;
   delete payload.generation_provider;
   delete payload.modal_job_id;
+  delete payload.kaggle_kernel;
   payload.metadata = { ...(order.metadata || {}),
     style: order.style, background: order.background, outfit: order.outfit,
     ...(order.checkout_kind ? { checkout_kind: order.checkout_kind } : {}),
     ...(order.generation_provider ? { generation_provider: order.generation_provider } : {}),
     ...(order.modal_job_id ? { modal_job_id: order.modal_job_id } : {}),
+    ...(order.kaggle_kernel ? { kaggle_kernel: order.kaggle_kernel } : {}),
     app_status: order.status };
   // Normalize any legacy bare marker to a per-order unique value.
   if (['admin', 'demo', 'promo'].includes(payload.stripe_session_id)) {
@@ -349,14 +356,81 @@ async function triggerModalGeneration(order) {
     generation_provider: 'modal', modal_job_id: body.job_id || null });
 }
 
+// ---------- AI generation: Kaggle LoRA (free T4, when configured) ----------
+// Pushes kaggle_app/kernel.py as a PRIVATE script kernel per order via the
+// Kaggle API (basic auth username:key), config injected into the source.
+// SECURITY: injected config holds 2h signed selfie URLs + webhook secret,
+// visible only to the Kaggle account owner in that private kernel. Rotate
+// KAGGLE_WEBHOOK_SECRET periodically; delete old hpm-* kernels.
+async function signedSelfieUrls(order, providerLabel) {
+  if (!supabase) throw new Error('Supabase is required for generation (selfie storage).');
+  const { data: files } = await supabase.storage.from('selfies').list(order.id);
+  const selfiePaths = (files || []).map((f) => `${order.id}/${f.name}`).sort();
+  if (selfiePaths.length < 3) throw new Error('No uploaded selfies found for this order.');
+  const urls = [];
+  for (const p of selfiePaths.slice(0, 12)) {
+    const { data, error } = await supabase.storage.from('selfies').createSignedUrl(p, 7200);
+    if (error || !data?.signedUrl) throw new Error(`Could not sign a selfie URL for ${providerLabel}.`);
+    urls.push(data.signedUrl);
+  }
+  return urls;
+}
+
+export function buildKaggleKernelSource(template, config) {
+  const line = 'ORDER_CONFIG = None  # __ORDER_CONFIG_PLACEHOLDER__';
+  if (!template.includes(line)) throw new Error('Kaggle kernel template placeholder missing.');
+  // JSON is valid Python for our config (strings/ints/lists only).
+  return template.replace(line, `ORDER_CONFIG = ${JSON.stringify(config)}`);
+}
+
+async function triggerKaggleGeneration(order) {
+  const selfieUrls = await signedSelfieUrls(order, 'Kaggle');
+  const secret = process.env.KAGGLE_WEBHOOK_SECRET || process.env.MODAL_WEBHOOK_SECRET;
+  const template = fs.readFileSync(path.join(__dirname, '..', 'kaggle_app', 'kernel.py'), 'utf8');
+  const source = buildKaggleKernelSource(template, {
+    order_id: order.id, selfie_urls: selfieUrls,
+    style: order.style, background: order.background, outfit: order.outfit,
+    pack_size: PACK_SIZE, callback_url: `${APP_URL}/api/kaggle/callback`,
+    webhook_secret: secret,
+  });
+  const slugName = `hpm-${order.id.replace(/-/g, '').slice(0, 12)}`;
+  const slug = `${process.env.KAGGLE_USERNAME}/${slugName}`;
+  const auth = Buffer.from(`${process.env.KAGGLE_USERNAME}:${process.env.KAGGLE_KEY}`).toString('base64');
+  const res = await fetch('https://www.kaggle.com/api/v1/kernels/push', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Basic ${auth}` },
+    body: JSON.stringify({
+      slug, newTitle: slugName, text: source, language: 'python',
+      kernelType: 'script', isPrivate: true, enableGpu: true,
+      enableInternet: true, machineShape: 'NvidiaTeslaT4',
+      datasetDataSources: [], competitionDataSources: [],
+      kernelDataSources: [], categoryIds: [],
+    }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok || body.error) {
+    throw new Error(`Kaggle push failed ${res.status}: ${JSON.stringify(body).slice(0, 300)}`);
+  }
+  await logEvent(order.id, 'generation_started',
+    `Kaggle LoRA kernel ${slug} (${selfieUrls.length} selfies, ${order.style}/${order.background}/${order.outfit})`);
+  return updateOrder(order.id, { status: 'generating', error: null,
+    generation_provider: 'kaggle', kaggle_kernel: slug });
+}
+
+
 async function triggerGeneration(order) {
   if (['generating','ready'].includes(order.status) && order.result_paths?.length) return order;
-  if (modalReady) {
-    try { return await triggerModalGeneration(order); }
+  // Provider preference: Modal (clean paid GPU) > Kaggle (free T4) >
+  // Cloudflare (free FLUX edit, identity drift). Submit failures cascade.
+  const attempts = [];
+  if (modalReady) attempts.push(['modal', triggerModalGeneration]);
+  if (kaggleReady) attempts.push(['kaggle', triggerKaggleGeneration]);
+  for (const [name, fn] of attempts) {
+    try { return await fn(order); }
     catch (e) {
-      console.error('[modal] submit failed, falling back to Cloudflare:', e.message);
-      await logEvent(order.id, 'modal_submit_failed', `${e.message} — falling back to Cloudflare`);
-      if (!cloudflareReady) {
+      console.error(`[${name}] submit failed, falling back:`, e.message);
+      await logEvent(order.id, `${name}_submit_failed`, `${e.message} — falling back`);
+      if (!cloudflareReady && name === attempts[attempts.length - 1][0]) {
         return updateOrder(order.id, { status: 'failed',
           error: `Generation could not start. Please retry later. ${e.message}`.slice(0, 500) });
       }
@@ -367,8 +441,10 @@ async function triggerGeneration(order) {
 
 // Modal result callback. Large JSON body (base64 images), so this route gets
 // its own parser and must be registered before the global 64kb express.json.
-app.post('/api/modal/callback', express.json({ limit: '30mb' }), async (req, res) => {
-  const expected = process.env.MODAL_WEBHOOK_SECRET || '';
+async function handleGenerationCallback(provider, req, res) {
+  const expected = (provider === 'kaggle'
+    ? (process.env.KAGGLE_WEBHOOK_SECRET || process.env.MODAL_WEBHOOK_SECRET)
+    : process.env.MODAL_WEBHOOK_SECRET) || '';
   const given = String(req.headers['x-webhook-secret'] || '');
   const ok = expected && given.length === expected.length &&
     crypto.timingSafeEqual(Buffer.from(given), Buffer.from(expected));
@@ -382,7 +458,7 @@ app.post('/api/modal/callback', express.json({ limit: '30mb' }), async (req, res
   }
   try {
     if (status !== 'ready' || !Array.isArray(images_b64) || !images_b64.length) {
-      await logEvent(order_id, 'generation_failed', `Modal: ${error || 'no images returned'}`);
+      await logEvent(order_id, 'generation_failed', `${provider}: ${error || 'no images returned'}`);
       await updateOrder(order_id, { status: 'failed',
         error: `Generation failed. Please retry later. ${error || ''}`.slice(0, 500) });
       return res.json({ ok: true });
@@ -399,16 +475,20 @@ app.post('/api/modal/callback', express.json({ limit: '30mb' }), async (req, res
       resultPaths.push(filePath);
     }
     await logEvent(order_id, 'generation_succeeded',
-      `Modal LoRA: ${resultPaths.length}/${PACK_SIZE} headshots delivered`);
+      `${provider} LoRA: ${resultPaths.length}/${PACK_SIZE} headshots delivered`);
     const ready = await updateOrder(order_id, { status: 'ready',
-      result_paths: resultPaths, error: null, generation_provider: 'modal' });
+      result_paths: resultPaths, error: null, generation_provider: provider });
     await sendReadyEmail(ready);
     res.json({ ok: true, delivered: resultPaths.length });
   } catch (e) {
-    console.error('[modal/callback]', e);
+    console.error(`[${provider}/callback]`, e);
     res.status(500).json({ error: 'Callback processing failed.' });
   }
-});
+}
+app.post('/api/modal/callback', express.json({ limit: '30mb' }),
+  (req, res) => handleGenerationCallback('modal', req, res));
+app.post('/api/kaggle/callback', express.json({ limit: '30mb' }),
+  (req, res) => handleGenerationCallback('kaggle', req, res));
 
 // ---------- Stripe webhook (raw body, must come before express.json) ----------
 app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), async (req, res) => {
@@ -459,9 +539,10 @@ app.get('/api/health', (req, res) => {
     ok: true,
     supabase: Boolean(supabase),
     stripe: Boolean(stripe),
-    generation: modalReady ? 'modal:SDXL-LoRA' : cloudflareReady ? CF_MODEL : 'queued (no provider configured)',
+    generation: modalReady ? 'modal:SDXL-LoRA' : kaggleReady ? 'kaggle:SDXL-LoRA' : cloudflareReady ? CF_MODEL : 'queued (no provider configured)',
     generationProvider,
     modalConfigured: modalReady,
+    kaggleConfigured: kaggleReady,
     cloudflareConfigured: cloudflareReady,
     packSize: PACK_SIZE,
     demoMode: !supabase || !stripe || !generationReady,

@@ -102,6 +102,18 @@ the identity-accurate path. When `MODAL_ENDPOINT_URL` +
 (~$0.20–0.40/order; Modal Starter's $30/month free credits cover roughly
 75–150 orders/month) and results return via `POST /api/modal/callback`.
 Cloudflare above remains the automatic fallback. Setup: `modal_app/README.md`.
+Note: Modal GPU functions require a payment method on file (even T4),
+despite the $30/month Starter credits.
+
+## 7. AI generation (Kaggle LoRA, free T4)
+
+Same SDXL LoRA recipe on Kaggle's free T4 kernels (`kaggle_app/`), pushed
+per order as a private kernel via the Kaggle API. Set `KAGGLE_USERNAME`,
+`KAGGLE_KEY`, `KAGGLE_WEBHOOK_SECRET` on Render (account must be
+phone-verified). Provider preference: Modal > Kaggle > Cloudflare;
+submit failures cascade to the next provider. Results return via
+`POST /api/kaggle/callback`. Setup, quota and secret-handling risks:
+`kaggle_app/README.md`.
 
 ## API
 

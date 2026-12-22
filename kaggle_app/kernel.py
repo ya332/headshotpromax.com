@@ -1,0 +1,258 @@
+"""
+HeadshotProMax — Kaggle GPU LoRA kernel (free T4, per customer).
+
+Pushed per order by the Render server as a PRIVATE Kaggle script kernel
+(machine_shape NvidiaTeslaT4, internet on). The server injects the order
+config by replacing the ORDER_CONFIG placeholder line below; for manual
+runs set env HPM_ORDER_CONFIG to a JSON string instead.
+
+Config: {order_id, selfie_urls (signed, 2h), style, background, outfit,
+pack_size, callback_url, webhook_secret}
+
+SECURITY: the injected config (signed selfie URLs + webhook secret) lives
+in this private kernel's source, visible only to the Kaggle account owner.
+Signed URLs expire in 2h. Rotate KAGGLE_WEBHOOK_SECRET periodically and
+delete old private kernels; never make these kernels public.
+
+Trains SDXL DreamBooth LoRA (fp16, 768, fp16-fix VAE — same recipe as
+modal_app/), generates the pack, POSTs base64 JPEGs to the callback,
+then deletes selfies + LoRA. Nothing is written to /kaggle/working
+except a status txt (no images, no selfies in kernel output).
+"""
+
+import base64
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+ORDER_CONFIG = None  # __ORDER_CONFIG_PLACEHOLDER__
+
+BASE_MODEL = "stabilityai/stable-diffusion-xl-base-1.0"
+TRIGGER = "sks"
+TRAIN_STEPS = 900
+LORA_RANK = 16
+RESOLUTION = 768
+
+BG_PROMPT = {
+    "studio gray": "seamless studio gray backdrop",
+    "soft white": "bright soft white studio backdrop",
+    "office blur": "modern office, softly blurred background",
+    "outdoor city": "outdoor city street, softly blurred background",
+    "warm beige": "warm beige studio backdrop",
+}
+STYLE_PROMPT = {
+    "corporate": "corporate professional headshot",
+    "creative": "creative professional portrait",
+    "linkedin": "LinkedIn profile headshot",
+    "executive": "executive portrait, confident",
+}
+NEGATIVE = (
+    "deformed, distorted face, extra fingers, blurry, low quality, "
+    "cartoon, illustration, painting, watermark, text, duplicate person, "
+    "different person, ugly, disfigured"
+)
+
+
+def load_config():
+    if ORDER_CONFIG:
+        return ORDER_CONFIG
+    raw = os.environ.get("HPM_ORDER_CONFIG")
+    if raw:
+        return json.loads(raw)
+    raise RuntimeError("No order config injected (placeholder not replaced, no HPM_ORDER_CONFIG env).")
+
+
+def ensure_deps():
+    """Kaggle python-gpu ships torch; diffusers/peft may be missing/old."""
+    try:
+        import diffusers, peft, accelerate  # noqa: F401
+        print(f"[deps] diffusers={diffusers.__version__} peft={peft.__version__}", flush=True)
+        return
+    except Exception as e:
+        print(f"[deps] installing ({e})", flush=True)
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q",
+                           "diffusers==0.32.2", "peft==0.14.0", "accelerate==1.2.1",
+                           "transformers==4.47.1", "safetensors==0.4.5"])
+
+
+def download_selfies(urls, dest_dir):
+    import requests
+    from PIL import Image, ImageOps
+
+    paths = []
+    for i, url in enumerate(urls):
+        r = requests.get(url, timeout=60)
+        r.raise_for_status()
+        img = Image.open(io.BytesIO(r.content))
+        img = ImageOps.exif_transpose(img).convert("RGB")
+        w, h = img.size
+        side = min(w, h)
+        img = img.crop(((w - side) // 2, (h - side) // 2, (w + side) // 2, (h + side) // 2))
+        img = img.resize((RESOLUTION, RESOLUTION), Image.LANCZOS)
+        p = os.path.join(dest_dir, f"selfie-{i}.jpg")
+        img.save(p, "JPEG", quality=92)
+        paths.append(p)
+    return paths
+
+
+def train_lora(selfie_paths, out_dir):
+    import numpy as np
+    import torch
+    import torch.nn.functional as F
+    from diffusers import AutoencoderKL, DDPMScheduler, StableDiffusionXLPipeline
+    from peft import LoraConfig
+    from PIL import Image
+
+    print(f"[gpu] {torch.cuda.get_device_name(0)} x{torch.cuda.device_count()}", flush=True)
+    device, dtype = "cuda", torch.float16  # T4: no bf16
+    vae = AutoencoderKL.from_pretrained("madebyollin/sdxl-vae-fp16-fix", torch_dtype=dtype)
+    pipe = StableDiffusionXLPipeline.from_pretrained(
+        BASE_MODEL, vae=vae, torch_dtype=dtype, variant="fp16", use_safetensors=True)
+    vae, text_encoder, text_encoder_2 = pipe.vae, pipe.text_encoder, pipe.text_encoder_2
+    tokenizer, tokenizer_2, unet = pipe.tokenizer, pipe.tokenizer_2, pipe.unet
+    del pipe
+    for m in (vae, text_encoder, text_encoder_2):
+        m.to(device, dtype=dtype).eval()
+        m.requires_grad_(False)
+    prompt = f"a photo of {TRIGGER} person"
+    with torch.no_grad():
+        latents = []
+        for p in selfie_paths:
+            px = torch.from_numpy(np.array(Image.open(p), dtype="float32") / 127.5 - 1.0)
+            px = px.permute(2, 0, 1).unsqueeze(0).to(device, dtype=dtype)
+            latents.append(vae.encode(px).latent_dist.sample() * vae.config.scaling_factor)
+        latents = torch.cat(latents)
+
+        def encode(text, tok, enc):
+            ids = tok(text, padding="max_length", max_length=tok.model_max_length,
+                      truncation=True, return_tensors="pt").input_ids.to(device)
+            out = enc(ids, output_hidden_states=True)
+            return out.hidden_states[-2], out[0]
+
+        emb1, _ = encode(prompt, tokenizer, text_encoder)
+        emb2, pooled = encode(prompt, tokenizer_2, text_encoder_2)
+        prompt_embeds = torch.cat([emb1, emb2], dim=-1)
+    del vae, text_encoder, text_encoder_2
+    torch.cuda.empty_cache()
+
+    unet.to(device, dtype=dtype)
+    unet.requires_grad_(False)
+    unet.add_adapter(LoraConfig(r=LORA_RANK, lora_alpha=LORA_RANK,
+                                init_lora_weights="gaussian",
+                                target_modules=["to_k", "to_q", "to_v", "to_out.0"]))
+    unet.enable_gradient_checkpointing()
+    params = [p for p in unet.parameters() if p.requires_grad]
+    opt = torch.optim.AdamW(params, lr=1e-4, betas=(0.9, 0.999), weight_decay=1e-2)
+    scheduler = DDPMScheduler.from_pretrained(BASE_MODEL, subfolder="scheduler")
+    time_ids = torch.tensor([[RESOLUTION, RESOLUTION, 0, 0, RESOLUTION, RESOLUTION]],
+                            device=device, dtype=dtype)
+    n = latents.shape[0]
+    unet.train()
+    for step in range(TRAIN_STEPS):
+        clean = latents[torch.randint(0, n, (1,), device=device)]
+        noise = torch.randn_like(clean)
+        t = torch.randint(0, scheduler.config.num_train_timesteps, (1,), device=device).long()
+        noisy = scheduler.add_noise(clean.float(), noise.float(), t).to(dtype)
+        pred = unet(noisy, t, prompt_embeds,
+                    added_cond_kwargs={"text_embeds": pooled, "time_ids": time_ids}).sample
+        loss = F.mse_loss(pred.float(), noise.float())
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(params, 1.0)
+        opt.step()
+        opt.zero_grad(set_to_none=True)
+        if step % 50 == 0:
+            print(f"[train] step {step}/{TRAIN_STEPS} loss {loss.item():.4f}", flush=True)
+    unet.save_lora_adapter(out_dir)
+    del unet, opt
+    torch.cuda.empty_cache()
+    print("[train] done", flush=True)
+
+
+def generate(lora_dir, style, background, outfit, pack_size):
+    import torch
+    from diffusers import AutoencoderKL, StableDiffusionXLPipeline
+
+    vae = AutoencoderKL.from_pretrained("madebyollin/sdxl-vae-fp16-fix", torch_dtype=torch.float16)
+    pipe = StableDiffusionXLPipeline.from_pretrained(
+        BASE_MODEL, vae=vae, torch_dtype=torch.float16, variant="fp16",
+        use_safetensors=True).to("cuda")
+    pipe.enable_vae_tiling()
+    pipe.load_lora_weights(lora_dir)
+    pipe.set_adapters(["default_0"], adapter_weights=[0.9])
+    backgrounds = [background] + [b for b in BG_PROMPT if b != background]
+    images_b64 = []
+    for i in range(pack_size):
+        bg = BG_PROMPT[backgrounds[i % len(backgrounds)]]
+        prompt = (
+            f"{STYLE_PROMPT.get(style, STYLE_PROMPT['corporate'])} of {TRIGGER} person, "
+            f"wearing a {outfit}, {bg}, head and shoulders, looking at camera, "
+            "natural expression, soft studio lighting, photorealistic, "
+            "natural skin texture, sharp focus, 85mm portrait lens")
+        img = pipe(prompt, negative_prompt=NEGATIVE, width=768, height=1024,
+                   num_inference_steps=30, guidance_scale=6.0,
+                   generator=torch.Generator("cuda").manual_seed(1000 + i)).images[0]
+        buf = io.BytesIO()
+        img.save(buf, "JPEG", quality=92)
+        images_b64.append(base64.b64encode(buf.getvalue()).decode())
+        print(f"[generate] {i + 1}/{pack_size}", flush=True)
+    return images_b64
+
+
+def callback(cfg, payload):
+    import requests
+
+    for attempt in range(3):
+        try:
+            r = requests.post(cfg["callback_url"], json=payload, timeout=120,
+                              headers={"X-Webhook-Secret": cfg.get("webhook_secret", "")})
+            if r.ok:
+                return True
+            print(f"[callback] attempt {attempt} -> {r.status_code} {r.text[:200]}", flush=True)
+        except Exception as e:  # noqa: BLE001
+            print(f"[callback] attempt {attempt} failed: {e}", flush=True)
+        time.sleep(10 * (attempt + 1))
+    return False
+
+
+def main():
+    cfg = load_config()
+    order_id = cfg["order_id"]
+    started = time.time()
+    work = tempfile.mkdtemp(prefix=f"hpm-{order_id}-")
+    status = "failed"
+    try:
+        ensure_deps()
+        selfie_paths = download_selfies(cfg["selfie_urls"][:12], work)
+        print(f"[job] order={order_id} selfies={len(selfie_paths)}", flush=True)
+        lora_dir = os.path.join(work, "lora")
+        train_lora(selfie_paths, lora_dir)
+        images = generate(lora_dir, cfg.get("style", "corporate"),
+                          cfg.get("background", "studio gray"),
+                          cfg.get("outfit", "business suit"),
+                          max(1, min(12, int(cfg.get("pack_size", 8)))))
+        ok = callback(cfg, {"order_id": order_id, "status": "ready", "images_b64": images,
+                            "provider": "kaggle",
+                            "elapsed_seconds": round(time.time() - started)})
+        status = "ready" if ok else "callback_failed"
+        print(f"[job] order={order_id} ready callback_ok={ok}", flush=True)
+    except Exception as e:  # noqa: BLE001
+        print(f"[job] order={order_id} FAILED: {e}", flush=True)
+        callback(cfg, {"order_id": order_id, "status": "failed",
+                       "error": str(e)[:500], "provider": "kaggle"})
+        raise
+    finally:
+        shutil.rmtree(work, ignore_errors=True)  # selfies + LoRA never persist
+        try:
+            with open("/kaggle/working/status.txt", "w") as f:
+                f.write(f"order={order_id} status={status}\n")
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    main()
