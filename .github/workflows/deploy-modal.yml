@@ -1,0 +1,27 @@
+name: Deploy Modal LoRA pipeline
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["modal_app/**"]
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+      MODAL_WEBHOOK_SECRET: ${{ secrets.MODAL_WEBHOOK_SECRET }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install modal
+      - name: Modal secret
+        run: |
+          if modal secret list | grep -q '^headshotpromax'; then modal secret delete headshotpromax --yes || true; fi
+          modal secret create headshotpromax WEBHOOK_SECRET="$MODAL_WEBHOOK_SECRET"
+      - name: Deploy
+        working-directory: modal_app
+        run: |
+          modal deploy app.py 2>&1 | tee /tmp/log
+          grep -Eo 'https://[a-zA-Z0-9.-]+\.modal\.run[^ ]*' /tmp/log | sort -u || true
