@@ -251,3 +251,19 @@ input[type="password"], input[type="text"] {
 .badge-failed { background: #fee2e2; color: #991b1b; }
 .badge-generating, .badge-queued_for_generation, .badge-paid { background: #fef9c3; color: #854d0e; }
 .creation-card{border:1px solid #e2e8f0;border-radius:16px;padding:18px;margin:16px 0;background:#fff}
+
+.green-banner {
+  background: #16a34a;
+  color: #fff;
+  border: 3px solid #15803d;
+  border-radius: 16px;
+  padding: 1.1rem 1.25rem;
+  margin: 1rem 0;
+  font-size: 1.25rem;
+  font-weight: 800;
+  line-height: 1.35;
+  text-align: center;
+  box-shadow: 0 8px 24px rgba(22,163,74,.35);
+}
+.green-banner span { display: block; font-size: 1rem; font-weight: 600; margin-top: .35rem; }
+.green-banner a { color: #fff; text-decoration: underline; }

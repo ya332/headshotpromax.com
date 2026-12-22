@@ -253,7 +253,7 @@ export default function App() {
             {busy && <span className="btn-spinner" aria-hidden="true" />}
             <span role="status">{phase === 'creating' ? 'Creating order…' : phase === 'uploading' ? `Uploading ${files.length} selfies…` : phase === 'checkout' ? 'Starting checkout…' : user ? 'Continue to checkout — $20' : 'Log in to continue'}</span>
           </button>
-          {busy && <p className="muted center" role="status">⏳ Hang tight — <strong>don't close this tab while uploading.</strong> Once checkout finishes, you can close it.</p>}
+          {busy && <div className="green-banner" role="alert">⚠️ <strong>Don't close this tab while uploading!</strong><span>Hang tight — once checkout finishes, you can close it.</span></div>}
           <p className="muted center">Your photos are stored privately and only used to generate your headshots.</p>
         </div>
       </section>
@@ -334,7 +334,7 @@ function OrderStatus({ orderId, onReset }) {
           <>
             <p className="status-line">{STATUS_COPY[status] || status}</p>
             <p className="muted">Order for {data.order.email} · {data.order.style} · {data.order.background} · {data.order.outfit}</p>
-            {['generating', 'paid', 'queued_for_generation'].includes(status) && <><div className="spinner" aria-label="Working" /><p className="notice-note">✅ <strong>You can close this tab now.</strong> Generation runs on our servers (15–30 minutes) — find your headshots later in <a className="link" href="/my">My creations</a>, or wait for our email.</p></>}
+            {['generating', 'paid', 'queued_for_generation'].includes(status) && <><div className="spinner" aria-label="Working" /><div className="green-banner" role="status">✓ <strong>You can close this browser now</strong><span>Generation runs on our servers — results in <a className="link" href="/my">My creations</a> in 15–30 minutes. We'll also email you.</span></div></>}
             {status === 'failed' && <button className="btn btn-primary" onClick={async()=>{await fetch(`/api/orders/${orderId}/retry`,{method:'POST'});window.location.reload();}}>Retry generation</button>}
             {data.results?.length > 0 && (
               <div className="gallery">
