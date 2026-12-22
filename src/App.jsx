@@ -296,7 +296,7 @@ const STATUS_COPY = {
   checkout_started: 'Checkout started — complete payment to begin.',
   paid: 'Payment confirmed — your headshots are next in line.',
   queued_for_generation: 'Payment confirmed. Your order is queued for generation.',
-  generating: 'Generating your headshots… this usually takes a few minutes.',
+  generating: 'Training a model on your photos and generating your headshots… this usually takes 15–30 minutes. You can close this tab — check My creations later.',
   ready: 'Your headshots are ready!',
   failed: 'Something went wrong during generation. Contact support and we will make it right.',
 };

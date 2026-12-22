@@ -94,6 +94,15 @@ no paid fallback provider.
 4. Until both Cloudflare vars are set, paid orders sit in
    `queued_for_generation` and start automatically once configured.
 
+## 6. AI generation (Modal LoRA, preferred when configured)
+
+Per-customer DreamBooth LoRA training on SDXL via Modal (`modal_app/`) —
+the identity-accurate path. When `MODAL_ENDPOINT_URL` +
+`MODAL_WEBHOOK_SECRET` are set on Render, generation trains on an L4 GPU
+(~$0.20–0.40/order; Modal Starter's $30/month free credits cover roughly
+75–150 orders/month) and results return via `POST /api/modal/callback`.
+Cloudflare above remains the automatic fallback. Setup: `modal_app/README.md`.
+
 ## API
 
 | Method | Route | Purpose |

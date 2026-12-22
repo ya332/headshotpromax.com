@@ -33,6 +33,15 @@ services:
         sync: false
       - key: CLOUDFLARE_API_TOKEN
         sync: false
+      # Modal LoRA pipeline (modal_app/README.md). Unset = Cloudflare fallback.
+      - key: MODAL_ENDPOINT_URL
+        sync: false
+      - key: MODAL_WEBHOOK_SECRET
+        sync: false
+      - key: MODAL_TOKEN_ID
+        sync: false
+      - key: MODAL_TOKEN_SECRET
+        sync: false
       - key: RESEND_API_KEY
         sync: false
       - key: EMAIL_FROM

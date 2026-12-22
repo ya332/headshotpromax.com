@@ -27,6 +27,15 @@ const stripe = process.env.STRIPE_SECRET_KEY ? new Stripe(process.env.STRIPE_SEC
 const CF_MODEL = process.env.CLOUDFLARE_MODEL || '@cf/black-forest-labs/flux-2-klein-4b';
 const PACK_SIZE = Math.min(12, Math.max(1, Number(process.env.PACK_SIZE || 8)));
 const cloudflareReady = Boolean(process.env.CLOUDFLARE_ACCOUNT_ID && process.env.CLOUDFLARE_API_TOKEN);
+// Modal LoRA pipeline (modal_app/): per-customer DreamBooth LoRA training on
+// an L4 GPU — the identity-accurate path. When configured it is preferred;
+// Cloudflare free FLUX remains the fallback. MODAL_ENDPOINT_URL is the
+// deployed `submit` web endpoint; MODAL_WEBHOOK_SECRET is the shared secret
+// sent both ways. MODAL_TOKEN_ID/SECRET are optional Modal proxy-auth
+// headers, only needed if the endpoint is deployed with proxy auth on.
+const modalReady = Boolean(process.env.MODAL_ENDPOINT_URL && process.env.MODAL_WEBHOOK_SECRET);
+const generationReady = modalReady || cloudflareReady;
+const generationProvider = modalReady ? 'modal' : cloudflareReady ? 'cloudflare' : 'none';
 
 // In-memory fallback so the app runs in demo mode before keys are configured.
 // Orders here vanish on restart; production must set Supabase env vars.
@@ -136,14 +145,20 @@ function hydrateOrder(row) {
     background: row.background || meta.background || 'studio gray',
     outfit: row.outfit || meta.outfit || 'business suit',
     checkout_kind: meta.checkout_kind || (isAdminMarker(row.stripe_session_id) ? 'admin' : null),
+    generation_provider: meta.generation_provider || null,
+    modal_job_id: meta.modal_job_id || null,
     status: meta.app_status || row.status };
 }
 function toDbOrder(order) {
   const payload = { ...order };
   delete payload.checkout_kind;
+  delete payload.generation_provider;
+  delete payload.modal_job_id;
   payload.metadata = { ...(order.metadata || {}),
     style: order.style, background: order.background, outfit: order.outfit,
     ...(order.checkout_kind ? { checkout_kind: order.checkout_kind } : {}),
+    ...(order.generation_provider ? { generation_provider: order.generation_provider } : {}),
+    ...(order.modal_job_id ? { modal_job_id: order.modal_job_id } : {}),
     app_status: order.status };
   // Normalize any legacy bare marker to a per-order unique value.
   if (['admin', 'demo', 'promo'].includes(payload.stripe_session_id)) {
@@ -248,15 +263,15 @@ async function generateOne(order, selfieBuffers, i, backgrounds) {
   return parseCloudflareImage(res.headers.get('content-type'), buf);
 }
 
-async function triggerGeneration(order) {
+async function triggerCloudflareGeneration(order) {
   if (['generating','ready'].includes(order.status) && order.result_paths?.length) return order;
   if (!cloudflareReady) {
-    await logEvent(order.id, 'generation_queued', 'Cloudflare not configured');
+    await logEvent(order.id, 'generation_queued', 'No generation provider configured');
     return updateOrder(order.id, { status: 'queued_for_generation' });
   }
   if (!supabase) throw new Error('Supabase is required for generation (selfie storage).');
   await logEvent(order.id, 'generation_started', `${PACK_SIZE} headshots, ${order.style}/${order.background}/${order.outfit}`);
-  await updateOrder(order.id, { status: 'generating', error: null });
+  await updateOrder(order.id, { status: 'generating', error: null, generation_provider: 'cloudflare' });
   const { data: files } = await supabase.storage.from('selfies').list(order.id);
   const selfiePaths = (files || []).map((f) => `${order.id}/${f.name}`).sort();
   if (!selfiePaths.length) throw new Error('No uploaded selfies found for this order.');
@@ -293,6 +308,107 @@ async function triggerGeneration(order) {
   await sendReadyEmail(ready);
   return ready;
 }
+
+// ---------- AI generation: Modal LoRA (preferred when configured) ----------
+// Async: POST signed selfie URLs to the Modal submit endpoint, which spawns
+// the GPU training job and returns a job id at once. Results come back via
+// POST /api/modal/callback (shared-secret verified). Order stays
+// 'generating' until the callback lands (~15-30 min: train + generate).
+async function triggerModalGeneration(order) {
+  if (!supabase) throw new Error('Supabase is required for generation (selfie storage).');
+  const { data: files } = await supabase.storage.from('selfies').list(order.id);
+  const selfiePaths = (files || []).map((f) => `${order.id}/${f.name}`).sort();
+  if (selfiePaths.length < 3) throw new Error('No uploaded selfies found for this order.');
+  const selfieUrls = [];
+  for (const p of selfiePaths.slice(0, 12)) {
+    const { data, error } = await supabase.storage.from('selfies').createSignedUrl(p, 7200);
+    if (error || !data?.signedUrl) throw new Error('Could not sign a selfie URL for Modal.');
+    selfieUrls.push(data.signedUrl);
+  }
+  const headers = { 'Content-Type': 'application/json',
+    'X-Webhook-Secret': process.env.MODAL_WEBHOOK_SECRET };
+  if (process.env.MODAL_TOKEN_ID && process.env.MODAL_TOKEN_SECRET) {
+    headers['Modal-Key'] = process.env.MODAL_TOKEN_ID;
+    headers['Modal-Secret'] = process.env.MODAL_TOKEN_SECRET;
+  }
+  const res = await fetch(process.env.MODAL_ENDPOINT_URL, {
+    method: 'POST', headers,
+    body: JSON.stringify({
+      order_id: order.id, selfie_urls: selfieUrls,
+      style: order.style, background: order.background, outfit: order.outfit,
+      pack_size: PACK_SIZE, callback_url: `${APP_URL}/api/modal/callback`,
+    }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok || !body.accepted) {
+    throw new Error(`Modal submit failed ${res.status}: ${JSON.stringify(body).slice(0, 300)}`);
+  }
+  await logEvent(order.id, 'generation_started',
+    `Modal LoRA job ${body.job_id || '?'} (${selfieUrls.length} selfies, ${order.style}/${order.background}/${order.outfit})`);
+  return updateOrder(order.id, { status: 'generating', error: null,
+    generation_provider: 'modal', modal_job_id: body.job_id || null });
+}
+
+async function triggerGeneration(order) {
+  if (['generating','ready'].includes(order.status) && order.result_paths?.length) return order;
+  if (modalReady) {
+    try { return await triggerModalGeneration(order); }
+    catch (e) {
+      console.error('[modal] submit failed, falling back to Cloudflare:', e.message);
+      await logEvent(order.id, 'modal_submit_failed', `${e.message} — falling back to Cloudflare`);
+      if (!cloudflareReady) {
+        return updateOrder(order.id, { status: 'failed',
+          error: `Generation could not start. Please retry later. ${e.message}`.slice(0, 500) });
+      }
+    }
+  }
+  return triggerCloudflareGeneration(order);
+}
+
+// Modal result callback. Large JSON body (base64 images), so this route gets
+// its own parser and must be registered before the global 64kb express.json.
+app.post('/api/modal/callback', express.json({ limit: '30mb' }), async (req, res) => {
+  const expected = process.env.MODAL_WEBHOOK_SECRET || '';
+  const given = String(req.headers['x-webhook-secret'] || '');
+  const ok = expected && given.length === expected.length &&
+    crypto.timingSafeEqual(Buffer.from(given), Buffer.from(expected));
+  if (!ok) return res.status(401).json({ error: 'Bad secret.' });
+  const { order_id, status, images_b64, error } = req.body || {};
+  if (!order_id) return res.status(400).json({ error: 'order_id required.' });
+  const order = await getOrder(order_id);
+  if (!order) return res.status(404).json({ error: 'Order not found.' });
+  if (order.status === 'ready' && order.result_paths?.length) {
+    return res.json({ ok: true, idempotent: true }); // callback retry
+  }
+  try {
+    if (status !== 'ready' || !Array.isArray(images_b64) || !images_b64.length) {
+      await logEvent(order_id, 'generation_failed', `Modal: ${error || 'no images returned'}`);
+      await updateOrder(order_id, { status: 'failed',
+        error: `Generation failed. Please retry later. ${error || ''}`.slice(0, 500) });
+      return res.json({ ok: true });
+    }
+    if (!supabase) return res.status(503).json({ error: 'Supabase not configured.' });
+    const resultPaths = [];
+    for (const b64 of images_b64.slice(0, PACK_SIZE)) {
+      const img = Buffer.from(String(b64).replace(/^data:image\/\w+;base64,/, ''), 'base64');
+      const filePath = `${order_id}/headshot-${resultPaths.length + 1}.jpg`;
+      const { error: upErr } = await supabase.storage.from('results')
+        .upload(filePath, img, { contentType: 'image/jpeg', upsert: true });
+      if (upErr) throw upErr;
+      await supabase.from('results').insert({ order_id, storage_path: filePath });
+      resultPaths.push(filePath);
+    }
+    await logEvent(order_id, 'generation_succeeded',
+      `Modal LoRA: ${resultPaths.length}/${PACK_SIZE} headshots delivered`);
+    const ready = await updateOrder(order_id, { status: 'ready',
+      result_paths: resultPaths, error: null, generation_provider: 'modal' });
+    await sendReadyEmail(ready);
+    res.json({ ok: true, delivered: resultPaths.length });
+  } catch (e) {
+    console.error('[modal/callback]', e);
+    res.status(500).json({ error: 'Callback processing failed.' });
+  }
+});
 
 // ---------- Stripe webhook (raw body, must come before express.json) ----------
 app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), async (req, res) => {
@@ -343,11 +459,12 @@ app.get('/api/health', (req, res) => {
     ok: true,
     supabase: Boolean(supabase),
     stripe: Boolean(stripe),
-    generation: cloudflareReady ? CF_MODEL : 'queued (Cloudflare not configured)',
-    generationProvider: 'cloudflare',
+    generation: modalReady ? 'modal:SDXL-LoRA' : cloudflareReady ? CF_MODEL : 'queued (no provider configured)',
+    generationProvider,
+    modalConfigured: modalReady,
     cloudflareConfigured: cloudflareReady,
     packSize: PACK_SIZE,
-    demoMode: !supabase || !stripe || !cloudflareReady,
+    demoMode: !supabase || !stripe || !generationReady,
     emailDelivery: Boolean(process.env.RESEND_API_KEY && process.env.EMAIL_FROM),
     authConfigured: Boolean(supabase),
     priceCents: PRICE_CENTS,
@@ -507,8 +624,8 @@ app.get('/api/orders/:id', rateLimit(120, 60_000), async (req, res) => {
   let order = await getOrder(req.params.id);
   if (!order) return res.status(404).json({ error: 'Order not found.' });
   try {
-    // Orders queued before Cloudflare was configured start once it is.
-    if (order.status === 'queued_for_generation' && cloudflareReady && order.stripe_session_id && !polling.has(order.id)) {
+    // Orders queued before a provider was configured start once one is.
+    if (order.status === 'queued_for_generation' && generationReady && order.stripe_session_id && !polling.has(order.id)) {
       polling.add(order.id);
       try { order = await triggerGeneration(order); } finally { polling.delete(order.id); } }
   } catch (err) { console.error('[poll]', err); }
@@ -532,7 +649,8 @@ app.get('/api/orders/:id', rateLimit(120, 60_000), async (req, res) => {
       created_at: order.created_at,
     },
     results,
-    generationConfigured: cloudflareReady,
+    generationConfigured: generationReady,
+    generationProvider: order.generation_provider || generationProvider,
   });
 });
 
@@ -621,5 +739,5 @@ app.use((err, req, res, next) => {
 });
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) app.listen(PORT, () => {
-  console.log(`HeadshotProMax server on :${PORT} (supabase=${Boolean(supabase)}, stripe=${Boolean(stripe)}, generation=${cloudflareReady ? 'cloudflare' : 'queued'})`);
+  console.log(`HeadshotProMax server on :${PORT} (supabase=${Boolean(supabase)}, stripe=${Boolean(stripe)}, generation=${generationProvider})`);
 });
