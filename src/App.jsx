@@ -325,9 +325,18 @@ function OrderStatus({ orderId, onReset }) {
   const status = data?.order?.status;
   return (
     <div className="status-page">
-      <header className="nav"><Logo /><button className="btn btn-ghost" onClick={onReset}>New order</button></header>
+      <header className="nav"><Logo />
+        <div className="nav-auth">
+          <a className="btn btn-ghost" href="/my">My creations</a>
+          <a className="btn btn-primary" href="/">← Back to home</a>
+        </div>
+      </header>
       <main className="status-card">
         <h1>{status === 'ready' ? '🎉 Your headshots are ready' : 'Your headshots are on the way'}</h1>
+        <div className="status-actions">
+          <a className="btn btn-primary btn-lg" href="/">← Back to home</a>
+          <a className="btn btn-ghost btn-lg" href="/my">My creations</a>
+        </div>
         {error && <p className="error">{error}</p>}
         {!data && !error && <p>Loading your order…</p>}
         {data && (
@@ -346,6 +355,10 @@ function OrderStatus({ orderId, onReset }) {
                 ))}
               </div>
             )}
+            <div className="status-actions">
+              <a className="btn btn-primary btn-lg" href="/">← Back to home</a>
+              <button className="btn btn-ghost btn-lg" onClick={onReset}>Create more headshots</button>
+            </div>
           </>
         )}
       </main>
