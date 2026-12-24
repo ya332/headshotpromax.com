@@ -8,13 +8,23 @@ export const LANGS = [
   { code: 'de', label: 'DE', name: 'Deutsch' },
 ];
 const KEY = 'hpm-lang';
-export function detectLang() {
-  try {
-    const saved = localStorage.getItem(KEY);
-    if (LANGS.some((l) => l.code === saved)) return saved;
-  } catch {}
-  const nav = (navigator.language || 'en').slice(0, 2).toLowerCase();
-  return LANGS.some((l) => l.code === nav) ? nav : 'en';
+const COUNTRY_LANG = { TR:'tr', ES:'es', MX:'es', AR:'es', CO:'es', CL:'es', PE:'es', FR:'fr', BE:'fr', DE:'de', AT:'de', CH:'de' };
+export function savedLang() {
+  try { const v = localStorage.getItem(KEY); return LANGS.some((l) => l.code === v) ? v : null; } catch { return null; }
+}
+export function browserLang() {
+  for (const tag of (navigator.languages?.length ? navigator.languages : [navigator.language || ''])) {
+    const code = String(tag).slice(0, 2).toLowerCase();
+    if (LANGS.some((l) => l.code === code)) return code;
+  }
+  return null;
+}
+// Priority: saved choice > device/browser language > IP country > English.
+export function detectLang() { return savedLang() || browserLang() || 'en'; }
+let geoPromise = null;
+export function geoLang() {
+  if (!geoPromise) geoPromise = fetch('/api/geo').then((r) => r.json()).then((d) => COUNTRY_LANG[d?.country] || null).catch(() => null);
+  return geoPromise;
 }
 export function setLang(code) {
   try { localStorage.setItem(KEY, code); } catch {}
@@ -24,6 +34,8 @@ export function setLang(code) {
 export function useI18n() {
   const [lang, setLangState] = useState(detectLang);
   useEffect(() => {
+    // No saved/browser match: fall back to IP country (not saved, selector overrides).
+    if (!savedLang() && !browserLang()) geoLang().then((g) => { if (g && !savedLang()) { document.documentElement.lang = g; window.dispatchEvent(new CustomEvent('hpm-lang', { detail: g })); } });
     document.documentElement.lang = lang;
     const on = (e) => setLangState(e.detail);
     window.addEventListener('hpm-lang', on);

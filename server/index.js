@@ -641,6 +641,14 @@ app.get('/api/config', rateLimit(60, 60_000), (req, res) => {
   });
 });
 
+// Country-only geo hint for language auto-pick (no IP stored/returned).
+app.get('/api/geo', rateLimit(60, 60_000), (req, res) => {
+  const raw = req.headers['cf-ipcountry'] || req.headers['x-vercel-ip-country'] || req.headers['x-country-code'] || req.headers['x-geo-country'] || '';
+  const country = /^[A-Za-z]{2}$/.test(String(raw)) ? String(raw).toUpperCase() : null;
+  res.set('Cache-Control', 'private, no-store');
+  res.json({ country });
+});
+
 app.get('/api/health', (req, res) => {
   res.json({
     ok: true,
