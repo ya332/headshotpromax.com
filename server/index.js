@@ -50,6 +50,52 @@ const demoLogs = []; // generation events in demo mode (no Supabase)
 const demoTickets = []; // support tickets fallback (no Supabase / table not created yet)
 // Admin is enforced server-side only; the frontend merely shows/hides links.
 const ADMIN_EMAIL = 'alparslanyigitcan@gmail.com';
+const isAdminEmail = (e) => String(e || '').trim().toLowerCase() === ADMIN_EMAIL;
+// Guest free-preview abuse limit: 3/day per email + per IP, counting only
+// orders that actually start generating. Admin email is fully exempt so
+// admin testing is never blocked. Entries are recorded at generation
+// start (never-generated orders don't count) and released if that order
+// later fails or is deleted (failed/deleted orders don't count).
+const guestBuckets = new Map();
+function guestAbuseCheck(req, email) {
+  if (isAdminEmail(email)) return true;
+  const day = 24*60*60*1000, now = Date.now();
+  for (const key of [`email:${email}`, `ip:${req.ip}`]) {
+    const hits = (guestBuckets.get(key) || []).filter((h) => now - h.t < day);
+    guestBuckets.set(key, hits);
+    if (hits.length >= 3) return false;
+  }
+  return true;
+}
+function guestAbuseRecord(req, email, orderId) {
+  if (isAdminEmail(email)) return;
+  const now = Date.now();
+  for (const key of [`email:${email}`, `ip:${req.ip}`]) {
+    const hits = guestBuckets.get(key) || [];
+    if (!hits.some((h) => h.orderId === orderId)) hits.push({ t: now, orderId });
+    guestBuckets.set(key, hits);
+  }
+}
+function guestAbuseRelease(orderId) {
+  for (const [key, hits] of guestBuckets) {
+    const kept = hits.filter((h) => h.orderId !== orderId);
+    if (kept.length !== hits.length) guestBuckets.set(key, kept);
+  }
+}
+// DB-side email count: only guest orders that generated / are generating.
+// DB status 'paid' covers paid/queued/generating/ready; 'pending'
+// (created/uploaded/checkout) and 'failed' never count. Logged-in/admin
+// orders with the same email don't count either (guest metadata only).
+async function guestGeneratedCount(email) {
+  if (!supabase || isAdminEmail(email)) return 0;
+  const since = new Date(Date.now() - 24*60*60*1000).toISOString();
+  const { count, error } = await supabase.from('orders')
+    .select('id', { count: 'exact', head: true })
+    .eq('email', email).eq('status', 'paid')
+    .eq('metadata->>guest', 'true').gte('created_at', since);
+  if (error) { console.error('[guest] count failed', error.message); return 0; }
+  return count || 0;
+}
 // Bump when Privacy/Terms change materially; acceptance is recorded per order.
 export const LEGAL_VERSION = '2026-12-24';
 
@@ -74,6 +120,8 @@ export const presentationNegative = (p) => p === 'man' ? 'woman, female, feminin
 const rateBuckets = new Map();
 function rateLimit(max, windowMs) {
   return (req, res, next) => {
+    // Admin testing the guest funnel is exempt from its per-IP limits.
+    if (req.path === '/api/guest/orders' && isAdminEmail(req.body?.email)) return next();
     const key = `${req.ip}:${req.path.split('/').slice(0,3).join('/')}`;
     const now = Date.now();
     const hits = (rateBuckets.get(key) || []).filter((t) => now - t < windowMs);
@@ -331,7 +379,10 @@ async function updateOrder(id, patch) {
     }
   }
   const { retry, ...clean } = patch;
-  return saveOrder({ ...order, ...clean, updated_at: new Date().toISOString() });
+  const saved = await saveOrder({ ...order, ...clean, updated_at: new Date().toISOString() });
+  // Failed guest previews don't count toward the 3/day free-preview limit.
+  if (clean.status === 'failed') guestAbuseRelease(id);
+  return saved;
 }
 
 // Privacy promise, enforced in code: uploaded selfies are deleted from
@@ -942,16 +993,8 @@ app.post('/api/orders', rateLimit(10, 60_000), requireAuth, async (req, res) => 
 });
 
 // Guest funnel: no login, email for delivery, 1 free preview + blurred rest.
-const guestBuckets = new Map();
-function guestAbuseCheck(req, email) {
-  const day = 24*60*60*1000, now = Date.now();
-  for (const key of [`email:${email}`, `ip:${req.ip}`]) {
-    const hits = (guestBuckets.get(key) || []).filter((t) => now - t < day);
-    if (hits.length >= 3) return false;
-    hits.push(now); guestBuckets.set(key, hits);
-  }
-  return true;
-}
+// Limit helpers (guestAbuseCheck/Record/Release, guestGeneratedCount) are
+// defined near ADMIN_EMAIL above; admin email is exempt from all of them.
 app.post('/api/guest/orders', rateLimit(5, 60_000), async (req, res) => {
   const { email: rawEmail, style = 'corporate', background = 'studio gray', outfit = 'business suit', presentation, generation_mode = 'lora', generationMode, legal_accepted, legal_version } = req.body || {};
   const mode = generationMode || generation_mode;
@@ -965,11 +1008,7 @@ app.post('/api/guest/orders', rateLimit(5, 60_000), async (req, res) => {
   if (idemExisting) { const token = guestToken(idemExisting.id);
     return res.status(200).json({ order: { ...idemExisting, email: maskEmail(idemExisting.email) }, token, accessUrl: `${APP_URL}/?order=${idemExisting.id}&token=${token}`, idempotent: true }); }
   if (!guestAbuseCheck(req, email)) return res.status(429).json({ error: 'Free preview limit reached for today. Please log in or try again tomorrow.' });
-  if (supabase) {
-    const since = new Date(Date.now() - 24*60*60*1000).toISOString();
-    const { count } = await supabase.from('orders').select('id', { count: 'exact', head: true }).eq('email', email).gte('created_at', since);
-    if ((count || 0) >= 3) return res.status(429).json({ error: 'Free preview limit reached for this email today.' });
-  }
+  if ((await guestGeneratedCount(email)) >= 3) return res.status(429).json({ error: 'Free preview limit reached for this email today.' });
   const order = { id: crypto.randomUUID(), email, client_request_id: idemKey || null, user_id: null, guest: true, unlocked: false,
     style, background, outfit, presentation, generation_mode: mode,
     legal_accepted_at: new Date().toISOString(), legal_version: String(legal_version || LEGAL_VERSION).slice(0,32),
@@ -1044,6 +1083,13 @@ app.post('/api/orders/:id/checkout', rateLimit(20, 60_000), optionalAuth, async 
   if (order.guest && !order.unlocked) {
     // Guest free preview: generate now, first result free, rest blurred.
     if (!validGuestToken(order.id, req.body?.token || req.query.token)) return res.status(403).json({ error: 'Invalid guest access link.' });
+    // Enforce at generation start too (orders created earlier in bulk
+    // can't bypass), then record: only generating/generated previews
+    // count toward 3/day. Admin email exempt from both.
+    if (!guestAbuseCheck(req, order.email) || (await guestGeneratedCount(order.email)) >= 3) {
+      return res.status(429).json({ error: 'Free preview limit reached for this email today.' });
+    }
+    guestAbuseRecord(req, order.email, order.id);
     try {
       await logEvent(order.id, 'guest_preview_started', 'Guest free preview generation');
       const started = await updateOrder(order.id, { status: 'paid', amount_cents: PRICE_CENTS, checkout_kind: 'guest_preview', stripe_session_id: `guest:${order.id}` });
@@ -1349,6 +1395,7 @@ app.delete('/api/my/orders/:id', rateLimit(20, 60_000), requireAuth, async (req,
     } else {
       demoOrders.delete(order.id);
     }
+    guestAbuseRelease(order.id); // deleted previews don't count toward 3/day
     await logEvent(null, 'creation_deleted', `order ${order.id} deleted by owner`).catch(() => {});
     res.json({ ok: true, deleted: order.id });
   } catch (err) {
