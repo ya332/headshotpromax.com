@@ -927,20 +927,39 @@ app.post('/api/orders/:id/unlock', rateLimit(5, 60_000), optionalAuth, async (re
   } catch (err) { console.error(err); res.status(500).json({ error: 'Could not start checkout.' }); }
 });
 
-// Server-side blurred thumbnails for locked guest results: unblurred
-// signed URLs are never sent to locked guests.
-app.get('/api/orders/:id/results/:index/image', rateLimit(120, 60_000), async (req, res) => {
+// Stable same-origin result URLs for everyone (no expiring signed URLs,
+// which defeated every cache). Locked guests get server-blurred variants;
+// unblurred bytes are never sent to them. ?v=locked|full separates the
+// variants so each is safely immutable on device.
+export function resultImageUrl(order, i, token = '') {
+  const locked = isLockedGuest(order) && i > 0;
+  const q = new URLSearchParams({ v: locked ? 'locked' : 'full' });
+  if (token) q.set('token', token);
+  return `/api/orders/${order.id}/results/${i}/image?${q}`;
+}
+app.get('/api/orders/:id/results/:index/image', rateLimit(120, 60_000), optionalAuth, async (req, res) => {
   const order = await getOrder(req.params.id);
   const idx = Number(req.params.index);
   if (!order || !order.result_paths?.[idx]) return res.status(404).json({ error: 'Result not found.' });
   const locked = isLockedGuest(order) && idx > 0;
-  if (order.guest && !validGuestToken(order.id, req.query.token)) return res.status(403).json({ error: 'Invalid guest access link.' });
+  const owns = req.user && (order.user_id === req.user.id
+    || (order.email || '').toLowerCase() === (req.user.email || '').toLowerCase()
+    || (req.user.email || '').trim().toLowerCase() === ADMIN_EMAIL);
+  if (!owns && !validGuestToken(order.id, req.query.token)) {
+    return res.status(403).json({ error: 'Invalid guest access link.' });
+  }
+  // Immutable per variant: ETag revalidation answers 304 without touching
+  // storage; browsers/SW/IndexedDB normally serve it with no request at all.
+  const etag = `"${crypto.createHash('sha256')
+    .update(`${order.result_paths[idx]}:${locked ? 'locked' : 'full'}`).digest('hex').slice(0, 32)}"`;
+  res.set({ 'Cache-Control': 'private, max-age=31536000, immutable', ETag: etag });
+  if (req.headers['if-none-match'] === etag) return res.status(304).end();
   if (!supabase) return res.status(503).json({ error: 'Storage not configured.' });
   const { data, error } = await supabase.storage.from('results').download(order.result_paths[idx]);
   if (error || !data) return res.status(404).json({ error: 'Result not found.' });
   let buf = Buffer.from(await data.arrayBuffer());
   if (locked) buf = await sharp(buf).resize(240).blur(18).jpeg({ quality: 60 }).toBuffer();
-  res.set({ 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, no-store' });
+  res.set({ 'Content-Type': 'image/jpeg', 'Content-Length': buf.length });
   res.send(buf);
 });
 
@@ -967,16 +986,9 @@ app.get('/api/orders/:id', rateLimit(120, 60_000), async (req, res) => {
   let results = [];
   if (order.status === 'ready' && order.result_paths?.length) {
     const token = req.query.token || '';
-    if (isLockedGuest(order)) {
-      // Only our image endpoint: index 0 full, rest server-blurred.
-      results = order.result_paths.map((p, i) => ({ path: `result-${i + 1}`, locked: i > 0,
-        url: `/api/orders/${order.id}/results/${i}/image?token=${encodeURIComponent(token)}` }));
-    } else if (supabase) {
-      for (const p of order.result_paths) {
-        const { data } = await supabase.storage.from('results').createSignedUrl(p, 3600);
-        if (data?.signedUrl) results.push({ path: p, url: data.signedUrl, locked: false });
-      }
-    }
+    results = order.result_paths.map((p, i) => ({ path: `result-${i + 1}`,
+      locked: isLockedGuest(order) && i > 0,
+      url: resultImageUrl(order, i, order.guest ? token : '') }));
   }
   res.json({
     order: {
@@ -1014,14 +1026,10 @@ app.get('/api/my/orders', rateLimit(60, 60_000), requireAuth, async (req, res) =
     const out = [];
     for (const o of orders) {
       let results = [];
-      if (o.result_paths?.length && isLockedGuest(o)) {
-        results = o.result_paths.map((path, i) => ({ path: `result-${i + 1}`, locked: i > 0,
-          url: `/api/orders/${o.id}/results/${i}/image?token=${encodeURIComponent(guestToken(o.id))}` }));
-      } else if (supabase && o.result_paths?.length) {
-        for (const path of o.result_paths) {
-          const { data } = await supabase.storage.from('results').createSignedUrl(path, 3600);
-          if (data?.signedUrl) results.push({ path, url: data.signedUrl, locked: false });
-        }
+      if (o.result_paths?.length) {
+        results = o.result_paths.map((path, i) => ({ path: `result-${i + 1}`,
+          locked: isLockedGuest(o) && i > 0,
+          url: resultImageUrl(o, i, o.guest ? guestToken(o.id) : '') }));
       }
       out.push({ id: o.id, email: o.email, status: o.status, style: o.style,
         background: o.background, outfit: o.outfit, presentation: o.presentation || null, generation_mode: normalizeGenerationMode(o.generation_mode), amount_cents: o.amount_cents,
@@ -1303,13 +1311,27 @@ app.get('/assets/styles/:name.jpg', (req, res) => {
   const data = STYLE_IMAGES[req.params.name];
   if (!data) return res.status(404).send('not found');
   const buf = Buffer.from(data.split(',')[1], 'base64');
-  res.set({ 'Content-Type': 'image/jpeg', 'Content-Length': buf.length, 'Cache-Control': 'public, max-age=31536000, immutable' });
+  const etag = `"style-${req.params.name}-${buf.length}"`;
+  res.set({ 'Content-Type': 'image/jpeg', 'Content-Length': buf.length, ETag: etag,
+    'Cache-Control': 'public, max-age=31536000, immutable' });
+  if (req.headers['if-none-match'] === etag) return res.status(304).end();
   return res.send(buf);
 });
 const dist = path.join(__dirname, '..', 'dist');
 if (fs.existsSync(dist)) {
-  app.use(express.static(dist));
-  app.get('*', (req, res) => res.sendFile(path.join(dist, 'index.html')));
+  app.use(express.static(dist, {
+    setHeaders(res, filePath) {
+      if (filePath.endsWith('sw.js') || filePath.endsWith('.html')) {
+        res.set('Cache-Control', 'no-cache');
+      } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+        res.set('Cache-Control', 'public, max-age=31536000, immutable');
+      }
+    },
+  }));
+  app.get('*', (req, res) => {
+    res.set('Cache-Control', 'no-cache');
+    res.sendFile(path.join(dist, 'index.html'));
+  });
 }
 
 app.use((err, req, res, next) => {

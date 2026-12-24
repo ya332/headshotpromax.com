@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { getSupabase } from './supabaseClient.js';
-import { STYLE_IMAGES } from './styleImages.js';
+import { getCachedImageUrl, resultCacheKey, invalidateLockedImages, clearResultImageCache } from './imageCache.js';
 import { saveDraft, loadDraft, clearDraft } from './draftStore.js';
 import { LANGS, useI18n } from './i18n.js';
 
@@ -45,12 +45,30 @@ function Loading({ label = 'Loading…', progress = null, compact = false }) {
   );
 }
 
+// Image served from the on-device cache (IndexedDB blob -> object URL)
+// after the first fetch, so preview/details/My creations don't re-request
+// the backend. cacheKey must be stable across visits (see imageCache.js).
+function CachedImg({ cacheKey, src, headers, alt = '', onLoad, onError, ...rest }) {
+  const [url, setUrl] = useState('');
+  const headersKey = headers?.Authorization || '';
+  useEffect(() => {
+    let live = true;
+    getCachedImageUrl(cacheKey, src, headers)
+      .then((u) => { if (live) setUrl(u); })
+      .catch(() => { if (live) { setUrl(src); onError?.(); } });
+    return () => { live = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cacheKey, src, headersKey]);
+  if (!url) return <span className="cached-img-placeholder" aria-hidden="true" />;
+  return <img src={url} alt={alt} onLoad={onLoad} onError={onError} {...rest} />;
+}
+
 // Example portraits are AI-generated fictional people — not real customers.
 const STYLES = [
-  { id: 'corporate', labelKey:'corporate', descKey:'corporateD', label: 'Corporate', desc: 'Classic, boardroom-ready', img: STYLE_IMAGES.corporate, alt: 'AI example of the Corporate style: fictional woman in a navy suit' },
-  { id: 'creative', labelKey:'creative', descKey:'creativeD', label: 'Creative', desc: 'Relaxed, modern, expressive', img: STYLE_IMAGES.creative, alt: 'AI example of the Creative style: fictional man in a black turtleneck' },
-  { id: 'linkedin', labelKey:'linkedin', descKey:'linkedinD', label: 'LinkedIn', desc: 'Clean profile-photo look', img: STYLE_IMAGES.linkedin, alt: 'AI example of the LinkedIn style: fictional woman in a smart blazer' },
-  { id: 'executive', labelKey:'executive', descKey:'executiveD', label: 'Executive', desc: 'Premium, confident, formal', img: STYLE_IMAGES.executive, alt: 'AI example of the Executive style: fictional man in a charcoal suit' },
+  { id: 'corporate', labelKey:'corporate', descKey:'corporateD', label: 'Corporate', desc: 'Classic, boardroom-ready', img: '/assets/styles/corporate.jpg', alt: 'AI example of the Corporate style: fictional woman in a navy suit' },
+  { id: 'creative', labelKey:'creative', descKey:'creativeD', label: 'Creative', desc: 'Relaxed, modern, expressive', img: '/assets/styles/creative.jpg', alt: 'AI example of the Creative style: fictional man in a black turtleneck' },
+  { id: 'linkedin', labelKey:'linkedin', descKey:'linkedinD', label: 'LinkedIn', desc: 'Clean profile-photo look', img: '/assets/styles/linkedin.jpg', alt: 'AI example of the LinkedIn style: fictional woman in a smart blazer' },
+  { id: 'executive', labelKey:'executive', descKey:'executiveD', label: 'Executive', desc: 'Premium, confident, formal', img: '/assets/styles/executive.jpg', alt: 'AI example of the Executive style: fictional man in a charcoal suit' },
 ];
 const GENERATION_MODES = [
   { id: 'lora', labelKey:'lora', badgeKey:'loraBadge', descKey:'loraD', label: 'LoRA training', badge: 'New poses', desc: 'Trains a mini model on your selfies (~15–25 min). New poses and outfits — identity is learned, so it can drift.' },
@@ -126,7 +144,7 @@ function SiteNav({ user, supabase, landing = false, current = '' }) {
           {LANGS.map((l) => <option key={l.code} value={l.code}>{l.label} · {l.name}</option>)}
         </select>
         {user && supabase && (
-          <button className="btn btn-ghost nav-logout" onClick={async () => { await supabase.auth.signOut(); window.location.href = '/'; }}>{t('logout')}</button>
+          <button className="btn btn-ghost nav-logout" onClick={async () => { await clearResultImageCache(); await supabase.auth.signOut(); window.location.href = '/'; }}>{t('logout')}</button>
         )}
       </nav>
     </header>
@@ -287,7 +305,7 @@ export default function App() {
           {STYLES.map((s) => (
             <button key={s.id} type="button" aria-pressed={style === s.id} className={`style-card ${style === s.id ? 'selected' : ''}`} onClick={() => setStyle(s.id)}>
               <span className="style-photo">
-                <img src={s.img} alt={s.alt} width="480" height="600" loading="lazy" />
+                <CachedImg cacheKey={`style:${s.id}`} src={s.img} alt={s.alt} width="480" height="600" loading="lazy" />
                 <span className="style-badge">{t('aiExample')}</span>
                 {style === s.id && <span className="style-selected">{t('selected')}</span>}
               </span>
@@ -472,9 +490,34 @@ function GetHelpButton({ orderId, topic, className = '' }) {
   return <a className={`btn btn-help btn-lg ${className}`} href={supportHref(orderId, topic)}>🛟 {t('getHelp')}</a>;
 }
 
+function GalleryItem({ orderId, index, result, session, guest, onSettled }) {
+  const { t } = useI18n();
+  const [downloadUrl, setDownloadUrl] = useState('');
+  const cacheKey = resultCacheKey(orderId, index, result.locked);
+  const headers = session?.access_token ? { Authorization: `Bearer ${session.access_token}` } : {};
+  useEffect(() => {
+    if (result.locked) return;
+    let live = true;
+    // Same cache entry as the preview img: no second backend request.
+    getCachedImageUrl(cacheKey, result.url, headers)
+      .then((u) => { if (live) setDownloadUrl(u); }).catch(() => {});
+    return () => { live = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cacheKey, result.url, session?.access_token]);
+  return (
+    <figure>
+      <CachedImg cacheKey={cacheKey} src={result.url} headers={headers}
+        alt={`Generated headshot ${index + 1}`} onLoad={onSettled} onError={onSettled} />
+      {result.locked
+        ? <span className="btn btn-ghost" aria-disabled="true">🔒 {t('locked')}</span>
+        : <a className="btn btn-primary" href={downloadUrl || result.url} download={`headshot-${index + 1}.jpg`}>{index === 0 && guest ? t('freeDownload') : t('download')}</a>}
+    </figure>
+  );
+}
+
 function OrderStatus({ orderId, onReset }) {
   const { t } = useI18n();
-  const { user, supabase } = useAuth();
+  const { session, user, supabase } = useAuth();
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
   const [imgsLoaded, setImgsLoaded] = useState(0);
@@ -499,6 +542,14 @@ function OrderStatus({ orderId, onReset }) {
   }, [orderId]);
 
   const status = data?.order?.status;
+  // After unlock, blurred previews in the device cache must not be reused.
+  const wasLocked = useRef(null);
+  useEffect(() => {
+    const locked = data?.order?.locked;
+    if (locked === undefined) return;
+    if (wasLocked.current === true && locked === false) invalidateLockedImages(orderId);
+    wasLocked.current = locked;
+  }, [data?.order?.locked, orderId]);
   return (
     <div className="status-page">
       <SiteNav user={user} supabase={supabase} />
@@ -538,6 +589,7 @@ function OrderStatus({ orderId, onReset }) {
               <div className="green-banner" role="status"><strong>{t('freePreview')}</strong><span>{t('unlockNote')}</span>
                 <button className="btn btn-primary btn-lg" onClick={async () => {
                   const token = new URLSearchParams(window.location.search).get('token') || '';
+                  await invalidateLockedImages(orderId);
                   const r = await fetch(`/api/orders/${orderId}/unlock`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token }) });
                   const j = await r.json().catch(() => ({}));
                   if (j.url) window.location.href = j.url; else setError(j.error || 'Could not start checkout.');
@@ -548,12 +600,8 @@ function OrderStatus({ orderId, onReset }) {
             {data.results?.length > 0 && (
               <div className="gallery">
                 {data.results.map((r, i) => (
-                  <figure key={r.path}>
-                    <img src={r.url} alt={`Generated headshot ${i + 1}`} onLoad={() => setImgsLoaded((n) => n + 1)} onError={() => setImgsLoaded((n) => n + 1)} />
-                    {r.locked
-                      ? <span className="btn btn-ghost" aria-disabled="true">🔒 {t('locked')}</span>
-                      : <a className="btn btn-primary" href={r.url} download={`headshot-${i + 1}.png`}>{i === 0 && data.order.guest ? t('freeDownload') : t('download')}</a>}
-                  </figure>
+                  <GalleryItem key={r.path} orderId={orderId} index={i} result={r} session={session}
+                    guest={data.order.guest} onSettled={() => setImgsLoaded((n) => n + 1)} />
                 ))}
               </div>
             )}
@@ -743,7 +791,9 @@ function MyCreationsPage() {
           <article key={o.id} className="creation-card creation-row">
             <a className="creation-thumb" href={href} aria-label={`Open ${o.style} creation`}>
               {o.results?.[0]
-                ? <img src={o.results[0].url} alt="" loading="lazy" />
+                ? <CachedImg cacheKey={resultCacheKey(o.id, 0, o.results[0].locked)} src={o.results[0].url}
+                    headers={session?.access_token ? { Authorization: `Bearer ${session.access_token}` } : {}}
+                    alt="" loading="lazy" />
                 : <span className="creation-thumb-placeholder" aria-hidden="true">{failed ? '!' : '◌'}</span>}
             </a>
             <div className="creation-main">
@@ -766,14 +816,6 @@ function MyCreationsPage() {
                 {ready ? t('viewHeadshots') : failed ? t('viewDetails') : t('viewStatus')}
               </a>
               <GetHelpButton orderId={o.id} topic={failed ? 'generation_failed' : ready ? 'not_like_me' : undefined} />
-              {!['paid','queued_for_generation','generating'].includes(o.status) && (
-                <button className="btn btn-ghost" onClick={async () => {
-                  if (!window.confirm(t('confirmDelete'))) return;
-                  const r = await fetch(`/api/my/orders/${o.id}`, { method: 'DELETE', headers: await authHeaders(session) });
-                  if (r.ok) setOrders((prev) => (prev || []).filter((x) => x.id !== o.id));
-                  else { const j = await r.json().catch(() => ({})); setError(j.error || 'Delete failed.'); }
-                }}>{t('deleteCreation')}</button>
-              )}
             </div>
           </article>
           );
