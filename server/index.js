@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import Stripe from 'stripe';
 import { createClient } from '@supabase/supabase-js';
 import sharp from 'sharp';
+import { STYLE_IMAGES } from '../src/styleImages.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -1165,6 +1166,15 @@ app.get('/api/admin/logs', rateLimit(30, 60_000), requireAdmin, async (req, res)
 
 app.use('/api', (req,res)=>res.status(404).json({error:'Not found.'}));
 // Serve built frontend (Render single service)
+// Style example images: embedded base64 (snapshot push is text-only, binary
+// public/assets JPGs never reach GitHub/Render), served as real JPEG URLs.
+app.get('/assets/styles/:name.jpg', (req, res) => {
+  const data = STYLE_IMAGES[req.params.name];
+  if (!data) return res.status(404).send('not found');
+  const buf = Buffer.from(data.split(',')[1], 'base64');
+  res.set({ 'Content-Type': 'image/jpeg', 'Content-Length': buf.length, 'Cache-Control': 'public, max-age=31536000, immutable' });
+  return res.send(buf);
+});
 const dist = path.join(__dirname, '..', 'dist');
 if (fs.existsSync(dist)) {
   app.use(express.static(dist));
