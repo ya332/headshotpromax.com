@@ -52,13 +52,17 @@ const demoTickets = []; // support tickets fallback (no Supabase / table not cre
 const ADMIN_EMAIL = 'alparslanyigitcan@gmail.com';
 const isAdminEmail = (e) => String(e || '').trim().toLowerCase() === ADMIN_EMAIL;
 // Guest free-preview abuse limit: 3/day per email + per IP, counting only
-// orders that actually start generating. Admin email is fully exempt so
-// admin testing is never blocked. Entries are recorded at generation
+// orders that actually start generating. Entries are recorded at generation
 // start (never-generated orders don't count) and released if that order
 // later fails or is deleted (failed/deleted orders don't count).
+// SECURITY: the admin exemption applies ONLY to a verified authenticated
+// admin session. req.user is set exclusively by optionalAuth/requireAuth
+// after supabase.auth.getUser(token) validates the bearer token server-side,
+// so typing the admin email into the guest funnel grants nothing.
+export const isVerifiedAdmin = (req) => isAdminEmail(req?.user?.email);
 const guestBuckets = new Map();
-function guestAbuseCheck(req, email) {
-  if (isAdminEmail(email)) return true;
+function guestAbuseCheck(req, email, exempt = false) {
+  if (exempt) return true;
   const day = 24*60*60*1000, now = Date.now();
   for (const key of [`email:${email}`, `ip:${req.ip}`]) {
     const hits = (guestBuckets.get(key) || []).filter((h) => now - h.t < day);
@@ -67,8 +71,8 @@ function guestAbuseCheck(req, email) {
   }
   return true;
 }
-function guestAbuseRecord(req, email, orderId) {
-  if (isAdminEmail(email)) return;
+function guestAbuseRecord(req, email, orderId, exempt = false) {
+  if (exempt) return;
   const now = Date.now();
   for (const key of [`email:${email}`, `ip:${req.ip}`]) {
     const hits = guestBuckets.get(key) || [];
@@ -86,8 +90,8 @@ function guestAbuseRelease(orderId) {
 // DB status 'paid' covers paid/queued/generating/ready; 'pending'
 // (created/uploaded/checkout) and 'failed' never count. Logged-in/admin
 // orders with the same email don't count either (guest metadata only).
-async function guestGeneratedCount(email) {
-  if (!supabase || isAdminEmail(email)) return 0;
+async function guestGeneratedCount(email, exempt = false) {
+  if (!supabase || exempt) return 0;
   const since = new Date(Date.now() - 24*60*60*1000).toISOString();
   const { count, error } = await supabase.from('orders')
     .select('id', { count: 'exact', head: true })
@@ -96,6 +100,54 @@ async function guestGeneratedCount(email) {
   if (error) { console.error('[guest] count failed', error.message); return 0; }
   return count || 0;
 }
+// Is this delivery email already a registered account? Primary source is
+// Supabase Auth via the service-role admin API (profiles is not populated
+// by signup, so it is only a fallback). The hardcoded admin email always
+// counts as registered. Returns { registered, userId }.
+async function findRegisteredUser(email) {
+  const target = String(email || '').trim().toLowerCase();
+  if (!target) return { registered: false, userId: null };
+  if (isAdminEmail(target)) return { registered: true, userId: null };
+  if (!supabase) return { registered: false, userId: null };
+  try {
+    // No get-by-email in the JS admin API: page through users (small base;
+    // 10 pages x 1000 is a hard cap, profiles fallback covers beyond that).
+    for (let page = 1; page <= 10; page++) {
+      const { data, error } = await supabase.auth.admin.listUsers({ page, perPage: 1000 });
+      if (error) throw error;
+      const users = data?.users || [];
+      const hit = users.find((u) => String(u.email || '').trim().toLowerCase() === target);
+      if (hit) return { registered: true, userId: hit.id };
+      if (users.length < 1000) break;
+    }
+    return { registered: false, userId: null };
+  } catch (e) {
+    console.error('[guest] auth user lookup failed, trying profiles', e.message);
+    try {
+      const { data } = await supabase.from('profiles').select('id,email').ilike('email', target).limit(1);
+      if (data?.length) return { registered: true, userId: data[0].id };
+    } catch {}
+    return { registered: false, userId: null };
+  }
+}
+// Guest-funnel gate for a delivery email. Registered email requires a
+// verified session for that SAME email; anyone else (incl. unauthenticated
+// admin-email typing, or a different logged-in user) is blocked. Returns
+// { blocked, registered, sameUser, exempt }.
+async function guestEmailGate(req, email) {
+  const verifiedEmail = String(req?.user?.email || '').trim().toLowerCase();
+  const sameUser = Boolean(verifiedEmail && verifiedEmail === String(email || '').trim().toLowerCase());
+  const { registered } = await findRegisteredUser(email);
+  return {
+    registered,
+    sameUser,
+    blocked: registered && !sameUser,
+    // Preview-limit exemption: verified admin session only, never the
+    // typed delivery email.
+    exempt: isVerifiedAdmin(req),
+  };
+}
+const EMAIL_REGISTERED_ERROR = { error: 'This email already has an account. Log in to continue.', code: 'email_registered' };
 // Bump when Privacy/Terms change materially; acceptance is recorded per order.
 export const LEGAL_VERSION = '2026-12-24';
 
@@ -120,8 +172,10 @@ export const presentationNegative = (p) => p === 'man' ? 'woman, female, feminin
 const rateBuckets = new Map();
 function rateLimit(max, windowMs) {
   return (req, res, next) => {
-    // Admin testing the guest funnel is exempt from its per-IP limits.
-    if (req.path === '/api/guest/orders' && isAdminEmail(req.body?.email)) return next();
+    // Verified admin session testing the guest funnel is exempt from its
+    // per-IP limits. Requires optionalAuth to run before rateLimit on
+    // those routes; a typed admin email in the body grants nothing.
+    if (isVerifiedAdmin(req) && (req.path === '/api/guest/orders' || req.path === '/api/orders' || /^\/api\/orders\/[^/]+\/checkout$/.test(req.path))) return next();
     const key = `${req.ip}:${req.path.split('/').slice(0,3).join('/')}`;
     const now = Date.now();
     const hits = (rateBuckets.get(key) || []).filter((t) => now - t < windowMs);
@@ -943,7 +997,7 @@ async function findIdempotentOrder(req, email) {
 }
 function rememberIdempotent(key, orderId) { if (key) idempotencyKeys.set(key, { orderId, at: Date.now() }); }
 
-app.post('/api/orders', rateLimit(10, 60_000), requireAuth, async (req, res) => {
+app.post('/api/orders', requireAuth, rateLimit(10, 60_000), async (req, res) => {
   const { style = 'corporate', background = 'studio gray', outfit = 'business suit', presentation, generation_mode = 'lora', generationMode, legal_accepted, legal_version } = req.body || {};
   const mode = generationMode || generation_mode;
   // Logged-in orders are linked to the account and use the account email.
@@ -993,9 +1047,37 @@ app.post('/api/orders', rateLimit(10, 60_000), requireAuth, async (req, res) => 
 });
 
 // Guest funnel: no login, email for delivery, 1 free preview + blurred rest.
-// Limit helpers (guestAbuseCheck/Record/Release, guestGeneratedCount) are
-// defined near ADMIN_EMAIL above; admin email is exempt from all of them.
-app.post('/api/guest/orders', rateLimit(5, 60_000), async (req, res) => {
+// Registered delivery emails must log in (guestEmailGate); preview-limit
+// exemption is verified-admin-session only. optionalAuth runs first so
+// req.user is trustworthy; absent/invalid token = normal guest.
+// Delivery-email account check for the guest funnel UI. Boolean only,
+// per-IP rate limited (own bucket), minimum response time so registered
+// vs not is not trivially timing-distinguishable beyond the boolean the
+// user explicitly asked to show.
+const emailCheckBuckets = new Map();
+function emailCheckRateLimit(req, res, next) {
+  const now = Date.now(), windowMs = 60_000, max = 15;
+  const hits = (emailCheckBuckets.get(req.ip) || []).filter((t) => now - t < windowMs);
+  if (hits.length >= max) return res.status(429).json({ error: 'Too many requests. Please wait a minute and try again.' });
+  hits.push(now); emailCheckBuckets.set(req.ip, hits);
+  if (emailCheckBuckets.size > 10000) emailCheckBuckets.clear();
+  next();
+}
+app.post('/api/guest/email-check', optionalAuth, emailCheckRateLimit, async (req, res) => {
+  const started = Date.now();
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  let registered = false;
+  if (email && email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    // Logged in as that same user: not a blocker for them.
+    const verifiedEmail = String(req.user?.email || '').trim().toLowerCase();
+    registered = verifiedEmail === email ? false : (await findRegisteredUser(email)).registered;
+  }
+  const wait = 120 - (Date.now() - started);
+  if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+  res.json({ registered });
+});
+
+app.post('/api/guest/orders', optionalAuth, rateLimit(5, 60_000), async (req, res) => {
   const { email: rawEmail, style = 'corporate', background = 'studio gray', outfit = 'business suit', presentation, generation_mode = 'lora', generationMode, legal_accepted, legal_version } = req.body || {};
   const mode = generationMode || generation_mode;
   const email = String(rawEmail || '').trim().toLowerCase();
@@ -1004,12 +1086,15 @@ app.post('/api/guest/orders', rateLimit(5, 60_000), async (req, res) => {
   if (!ALLOWED.presentation.includes(presentation)) return res.status(400).json({ error: 'Please select how you present: man, woman, or non-binary.' });
   if (legal_accepted !== true) return res.status(400).json({ error: 'Please agree to the Terms of Service and Privacy Policy before generating.' });
   if (!ALLOWED.generation_mode.includes(mode)) return res.status(400).json({ error: 'Please choose a generation mode: LoRA training or Face + Head tower.' });
+  const gate = await guestEmailGate(req, email);
+  if (gate.blocked) return res.status(409).json(EMAIL_REGISTERED_ERROR);
   const { key: idemKey, existing: idemExisting } = await findIdempotentOrder(req, email);
   if (idemExisting) { const token = guestToken(idemExisting.id);
     return res.status(200).json({ order: { ...idemExisting, email: maskEmail(idemExisting.email) }, token, accessUrl: `${APP_URL}/?order=${idemExisting.id}&token=${token}`, idempotent: true }); }
-  if (!guestAbuseCheck(req, email)) return res.status(429).json({ error: 'Free preview limit reached for today. Please log in or try again tomorrow.' });
-  if ((await guestGeneratedCount(email)) >= 3) return res.status(429).json({ error: 'Free preview limit reached for this email today.' });
-  const order = { id: crypto.randomUUID(), email, client_request_id: idemKey || null, user_id: null, guest: true, unlocked: false,
+  if (!guestAbuseCheck(req, email, gate.exempt)) return res.status(429).json({ error: 'Free preview limit reached for today. Please log in or try again tomorrow.' });
+  if ((await guestGeneratedCount(email, gate.exempt)) >= 3) return res.status(429).json({ error: 'Free preview limit reached for this email today.' });
+  // Verified same-email user: link the order to their account.
+  const order = { id: crypto.randomUUID(), email, client_request_id: idemKey || null, user_id: gate.sameUser ? req.user.id : null, guest: true, unlocked: false,
     style, background, outfit, presentation, generation_mode: mode,
     legal_accepted_at: new Date().toISOString(), legal_version: String(legal_version || LEGAL_VERSION).slice(0,32),
     status: 'created', amount_cents: PRICE_CENTS, created_at: new Date().toISOString(), updated_at: new Date().toISOString() };
@@ -1068,7 +1153,7 @@ app.post('/api/orders/:id/uploads', rateLimit(10, 60_000), upload.array('selfies
   }
 });
 
-app.post('/api/orders/:id/checkout', rateLimit(20, 60_000), optionalAuth, async (req, res) => {
+app.post('/api/orders/:id/checkout', optionalAuth, rateLimit(20, 60_000), async (req, res) => {
   const order = await getOrder(req.params.id);
   if (!order) return res.status(404).json({ error: 'Order not found.' });
   // Idempotent checkout: retry/refresh after payment returns the same order
@@ -1083,16 +1168,24 @@ app.post('/api/orders/:id/checkout', rateLimit(20, 60_000), optionalAuth, async 
   if (order.guest && !order.unlocked) {
     // Guest free preview: generate now, first result free, rest blurred.
     if (!validGuestToken(order.id, req.body?.token || req.query.token)) return res.status(403).json({ error: 'Invalid guest access link.' });
+    // Registered delivery email: only a verified session for that same
+    // email may proceed (UI check can't be bypassed here). Verified admin
+    // session is exempt from the preview limit; typed email never is.
+    const gate = await guestEmailGate(req, order.email);
+    if (gate.blocked) return res.status(409).json(EMAIL_REGISTERED_ERROR);
     // Enforce at generation start too (orders created earlier in bulk
     // can't bypass), then record: only generating/generated previews
-    // count toward 3/day. Admin email exempt from both.
-    if (!guestAbuseCheck(req, order.email) || (await guestGeneratedCount(order.email)) >= 3) {
+    // count toward 3/day.
+    if (!guestAbuseCheck(req, order.email, gate.exempt) || (await guestGeneratedCount(order.email, gate.exempt)) >= 3) {
       return res.status(429).json({ error: 'Free preview limit reached for this email today.' });
     }
-    guestAbuseRecord(req, order.email, order.id);
+    guestAbuseRecord(req, order.email, order.id, gate.exempt);
     try {
       await logEvent(order.id, 'guest_preview_started', 'Guest free preview generation');
-      const started = await updateOrder(order.id, { status: 'paid', amount_cents: PRICE_CENTS, checkout_kind: 'guest_preview', stripe_session_id: `guest:${order.id}` });
+      const started = await updateOrder(order.id, { status: 'paid',
+        ...(gate.sameUser ? { user_id: req.user.id } : {}),
+        ...(gate.exempt ? { amount_cents: 0, checkout_kind: 'admin', unlocked: true, unlock_kind: 'admin', stripe_session_id: `admin:${order.id}` }
+          : { amount_cents: PRICE_CENTS, checkout_kind: 'guest_preview', stripe_session_id: `guest:${order.id}` }) });
       triggerGeneration(started).catch(async (err) => { await updateOrder(order.id, { status: 'queued_for_generation', error: String(err.message || err) }).catch(() => {}); });
       return res.json({ url: `${APP_URL}/?order=${order.id}&token=${guestToken(order.id)}`, guestPreview: true });
     } catch (err) { console.error('[guest] preview failed', err); return res.status(500).json({ error: 'Could not start generation.' }); }

@@ -181,6 +181,7 @@ export default function App() {
   const [generationMode, setGenerationMode] = useState('lora');
   const [legalAccepted, setLegalAccepted] = useState(false);
   const [guestEmail, setGuestEmail] = useState('');
+  const [emailRegistered, setEmailRegistered] = useState(false);
   const { session, user, supabase } = useAuth();
   const [phase, setPhase] = useState(''); // '' | 'creating' | 'uploading' | 'checkout'
   const [uploadPct, setUploadPct] = useState(0);
@@ -204,6 +205,8 @@ export default function App() {
         if (OUTFITS.includes(draft.outfit)) setOutfit(draft.outfit);
         if (['man','woman','non-binary'].includes(draft.presentation)) setPresentation(draft.presentation);
         if (GENERATION_MODES.some((m) => m.id === draft.generationMode)) setGenerationMode(draft.generationMode);
+        if (draft.guestEmail) setGuestEmail(draft.guestEmail);
+        if (draft.legalAccepted) setLegalAccepted(true);
       }
       draftLoaded.current = true;
     });
@@ -213,11 +216,46 @@ export default function App() {
   useEffect(() => {
     if (!draftLoaded.current || busy) return;
     const t = setTimeout(() => {
-      if (files.length) saveDraft({ files, style, background, outfit, presentation, generationMode });
+      if (files.length) saveDraft({ files, style, background, outfit, presentation, generationMode, guestEmail, legalAccepted });
       else clearDraft();
     }, 300);
     return () => clearTimeout(t);
-  }, [files, style, background, outfit, presentation, generationMode, busy]);
+  }, [files, style, background, outfit, presentation, generationMode, guestEmail, legalAccepted, busy]);
+
+  // Registered delivery email in guest checkout -> redirect to account
+  // login (draft/selfies/style/email preserved in IndexedDB, restored
+  // after login, order then goes through the logged-in route with that
+  // account's rate limits). Server enforces the same rule with
+  // code=email_registered, so bypassing this UI check gains nothing.
+  async function redirectToLogin(email) {
+    await saveDraft({ files, style, background, outfit, presentation, generationMode, guestEmail: email, legalAccepted });
+    window.location.href = `/login?next=${encodeURIComponent('/#start')}&email=${encodeURIComponent(email)}&reason=registered`;
+  }
+  useEffect(() => {
+    if (user || busy) return;
+    const email = guestEmail.trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { setEmailRegistered(false); return; }
+    let live = true; let redirectTimer = null;
+    const t = setTimeout(async () => {
+      try {
+        const res = await fetch('/api/guest/email-check', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...(await authHeaders(session)) },
+          body: JSON.stringify({ email }),
+        });
+        const json = await res.json().catch(() => ({}));
+        if (!live) return;
+        setEmailRegistered(Boolean(json.registered));
+        if (json.registered) {
+          // Brief grace period to correct a typo; editing the email
+          // cancels via effect cleanup.
+          redirectTimer = setTimeout(() => { if (live) redirectToLogin(email); }, 2000);
+        }
+      } catch { if (live) setEmailRegistered(false); }
+    }, 700);
+    return () => { live = false; clearTimeout(t); if (redirectTimer) clearTimeout(redirectTimer); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [guestEmail, user, busy]);
 
   function onPick(e) {
     const picked = [...e.target.files].filter((f) => f.type.startsWith('image/'));
@@ -233,6 +271,7 @@ export default function App() {
     if (!presentation) return setError(t('errPresent'));
     if (!legalAccepted) return setError(t('errLegal'));
     if (!user && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(guestEmail.trim())) return setError(t('errEmail'));
+    if (!user && emailRegistered) { redirectToLogin(guestEmail.trim().toLowerCase()); return; }
     setPhase('creating');
     try {
       let idemKey = sessionStorage.getItem('hpm-idem-key');
@@ -242,8 +281,11 @@ export default function App() {
         headers: { 'Content-Type': 'application/json', 'Idempotency-Key': idemKey, ...(await authHeaders(session)) },
         body: JSON.stringify({ ...(user ? {} : { email: guestEmail.trim() }), style, background, outfit, presentation, generation_mode: generationMode, legal_accepted: true, legal_version: '2026-12-24', client_request_id: idemKey }),
       });
-      const { order, token: guestToken, error: orderError } = await orderRes.json();
-      if (!orderRes.ok) throw new Error(orderError || 'Could not create order.');
+      const { order, token: guestToken, error: orderError, code: orderCode } = await orderRes.json();
+      if (!orderRes.ok) {
+        if (orderCode === 'email_registered') { setEmailRegistered(true); setPhase(''); redirectToLogin(guestEmail.trim().toLowerCase()); return; }
+        throw new Error(orderError || 'Could not create order.');
+      }
 
       setPhase('uploading'); setUploadPct(0);
       const form = new FormData();
@@ -251,6 +293,7 @@ export default function App() {
       await new Promise((resolve, reject) => {
         const xhr = new XMLHttpRequest();
         xhr.open('POST', `/api/orders/${order.id}/uploads`);
+        if (session?.access_token) xhr.setRequestHeader('Authorization', `Bearer ${session.access_token}`);
         xhr.upload.onprogress = (e) => { if (e.lengthComputable) setUploadPct((e.loaded / e.total) * 100); };
         xhr.onload = () => {
           let json = {}; try { json = JSON.parse(xhr.responseText || '{}'); } catch {}
@@ -264,8 +307,11 @@ export default function App() {
 
       setPhase('checkout');
       const coRes = await fetch(`/api/orders/${order.id}/checkout`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(await authHeaders(session)) }, body: JSON.stringify(guestToken ? { token: guestToken } : {}) });
-      const { url, error: coError } = await coRes.json();
-      if (!coRes.ok || !url) throw new Error(coError || 'Could not start checkout.');
+      const { url, error: coError, code: coCode } = await coRes.json();
+      if (!coRes.ok || !url) {
+        if (coCode === 'email_registered') { setEmailRegistered(true); setPhase(''); redirectToLogin(guestEmail.trim().toLowerCase()); return; }
+        throw new Error(coError || 'Could not start checkout.');
+      }
       sessionStorage.removeItem('hpm-idem-key');
       window.location.href = url;
     } catch (err) {
@@ -400,14 +446,19 @@ export default function App() {
           </div>
 
           {draftRestored && files.length > 0 && <p className="notice-note" role="status">{t('restored',{n:files.length})}</p>}
-          {!user && <div className="options-grid"><label>{t('guestEmail')}<input type="email" required autoComplete="email" value={guestEmail} disabled={busy} onChange={(e) => setGuestEmail(e.target.value)} placeholder="you@example.com" /></label></div>}
-          {!user && <p className="notice-note">{t('guestNote')} <a className="link" href="/login?next=/#start" onClick={() => saveDraft({ files, style, background, outfit, presentation, generationMode })}>{t('login')}</a></p>}
+          {!user && <div className="options-grid"><label>{t('guestEmail')}<input type="email" required autoComplete="email" value={guestEmail} disabled={busy} onChange={(e) => { setGuestEmail(e.target.value); setEmailRegistered(false); }} placeholder="you@example.com" /></label></div>}
+          {!user && emailRegistered && (
+            <p className="notice-note" role="alert">{t('registeredEmail')}{' '}
+              <button type="button" className="btn btn-primary" onClick={() => redirectToLogin(guestEmail.trim().toLowerCase())}>{t('login')}</button>
+            </p>
+          )}
+          {!user && !emailRegistered && <p className="notice-note">{t('guestNote')} <a className="link" href="/login?next=/#start" onClick={() => saveDraft({ files, style, background, outfit, presentation, generationMode, guestEmail, legalAccepted })}>{t('login')}</a></p>}
           <label className="legal-check">
             <input type="checkbox" checked={legalAccepted} disabled={busy} onChange={(e) => setLegalAccepted(e.target.checked)} />
             <span>{t('agreePre')}<a className="link" href="/terms" target="_blank" rel="noreferrer">{t('agreeTerms')}</a>{t('agreeMid')}<a className="link" href="/privacy" target="_blank" rel="noreferrer">{t('agreePrivacy')}</a>{t('agreePost')}</span>
           </label>
           {error && <p className="error">{error}</p>}
-          <button className="btn btn-primary btn-lg btn-block" disabled={busy} aria-busy={busy} onClick={startCheckout}>
+          <button className="btn btn-primary btn-lg btn-block" disabled={busy || (!user && emailRegistered)} aria-busy={busy} onClick={startCheckout}>
             {busy && <span className="btn-spinner" aria-hidden="true" />}
             <span role="status">{phase === 'creating' ? t('creating') : phase === 'uploading' ? t('uploading',{n:files.length}) : phase === 'checkout' ? t('checkout') : user ? t('continueCheckout') : t('guestGenerate')}</span>
           </button>
@@ -599,7 +650,7 @@ function OrderStatus({ orderId, onReset }) {
               {refundMsg && <p className="notice-note" role="status">{refundMsg}</p>}
               <div className="status-actions">
                 <button className="btn btn-ghost btn-lg" onClick={async () => {
-                  const r = await fetch(`/api/orders/${orderId}/refund-request`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+                  const r = await fetch(`/api/orders/${orderId}/refund-request`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(await authHeaders(session)) }, body: '{}' });
                   const j = await r.json().catch(() => ({}));
                   setRefundMsg(r.ok ? t('refundRequested') : (j.error || t('fileTicket')));
                 }}>{t('requestRefund')}</button>
@@ -614,7 +665,7 @@ function OrderStatus({ orderId, onReset }) {
                 <button className="btn btn-primary btn-lg" onClick={async () => {
                   const token = new URLSearchParams(window.location.search).get('token') || '';
                   await invalidateLockedImages(orderId);
-                  const r = await fetch(`/api/orders/${orderId}/unlock`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token }) });
+                  const r = await fetch(`/api/orders/${orderId}/unlock`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(await authHeaders(session)) }, body: JSON.stringify({ token }) });
                   const j = await r.json().catch(() => ({}));
                   if (j.url) window.location.href = j.url; else setError(j.error || 'Could not start checkout.');
                 }}>{t('unlockBtn')}</button>
@@ -698,7 +749,7 @@ function AuthPage() {
   const { t } = useI18n();
   const params = new URLSearchParams(window.location.search);
   const [mode, setMode] = useState(params.get('mode') === 'signup' ? 'signup' : 'login');
-  const [email, setEmail] = useState('');
+  const [email, setEmail] = useState(params.get('email') || '');
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -728,6 +779,7 @@ function AuthPage() {
       <SiteNav user={user} supabase={supabase} />
       <main className="status-card auth-card">
         <h1>{mode === 'signup' ? t('createAccountTitle') : t('welcomeBack')}</h1>
+        {params.get('reason') === 'registered' && <p className="notice-note" role="alert">{t('registeredEmail')}</p>}
         {(params.get('next') || '').includes('#start') && <p className="notice-note">{t('photosSavedNote')}</p>}
         {authLoading && <Loading compact label={t('loading')} />}
         {!authLoading && authError && !user && <p className="notice-note">{t('loginUnavailable')}</p>}
