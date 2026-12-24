@@ -105,6 +105,19 @@ function PortraitTile({ i }) {
   );
 }
 
+// Readable local timestamp (viewer timezone, locale date order).
+// EN: "Dec 24, 2026 · 2:21 PM" (12h). TR/ES/FR/DE: "24 Ara 2026 · 14:21" (24h/military).
+function formatTimestamp(value, lang) {
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return '';
+  const date = new Intl.DateTimeFormat(lang, { month: 'short', day: 'numeric', year: 'numeric' }).format(d);
+  const time = new Intl.DateTimeFormat(lang, {
+    hour: lang === 'en' ? 'numeric' : '2-digit', minute: '2-digit',
+    hourCycle: lang === 'en' ? 'h12' : 'h23',
+  }).format(d);
+  return `${date} · ${time}`;
+}
+
 function Logo() {
   return (
     <a className="logo" href="/" aria-label="HeadshotProMax — go to home page">
@@ -515,7 +528,7 @@ function GalleryItem({ orderId, index, result, session, guest, onSettled }) {
 }
 
 function OrderStatus({ orderId, onReset }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const { session, user, supabase } = useAuth();
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
@@ -568,6 +581,11 @@ function OrderStatus({ orderId, onReset }) {
           <>
             <p><span className="badge badge-mode">{data.order.generation_mode === 'face_tower' ? t('faceTower') : t('lora')}</span>{' '}
               <OrderIdChip id={data.order.id || orderId} /></p>
+            {data.order.created_at && (
+              <p className="creation-date order-date">
+                <time dateTime={data.order.created_at}>{formatTimestamp(data.order.created_at, lang)}</time>
+              </p>
+            )}
             {pending && <>
               <Loading label="" />
               <div className="green-banner green-banner-sm" role="status">{tooLong ? t('topicTooLong') : `${t('closeBrowser')} · 15–30 min`}</div>
@@ -730,7 +748,7 @@ function AuthPage() {
 
 
 function MyCreationsPage() {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const { session, user, authLoading, authError, supabase } = useAuth();
   const [orders, setOrders] = useState(null);
   const [adminView, setAdminView] = useState(false);
@@ -808,7 +826,7 @@ function MyCreationsPage() {
                 <span className="badge badge-mode">{modeLabel}</span>
               </div>
               <p className="creation-date">
-                {new Date(o.created_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })}
+                <time dateTime={o.created_at}>{formatTimestamp(o.created_at, lang)}</time>
               </p>
             </div>
             <div className="creation-actions">

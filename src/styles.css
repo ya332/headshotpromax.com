@@ -379,7 +379,8 @@ input:disabled { opacity: .65; }
 .creation-main h2{margin:0;font-size:1.12rem;line-height:1.25;color:#fff;text-transform:capitalize;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .creation-badges{display:flex;flex-wrap:wrap;gap:.35rem;margin-top:.4rem;min-width:0}
 .creation-badges .badge{font-size:.72rem;padding:.16rem .5rem;max-width:100%;overflow:hidden;text-overflow:ellipsis}
-.creation-date{margin:.4rem 0 0;color:var(--muted);font-size:.85rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.creation-date{margin:.45rem 0 0;color:#cbd5e1;font-size:.95rem;font-weight:600;line-height:1.35;overflow-wrap:break-word}
+.order-date{text-align:center}
 .creation-actions{flex:none;display:grid;justify-items:end;gap:.45rem;min-width:0}
 .creation-view{display:inline-flex;align-items:center;justify-content:center;min-height:48px;padding:.75rem 1.25rem;font-size:.95rem;max-width:100%}
 .creation-help-link{background:linear-gradient(135deg,#f59e0b,#f97316);color:#111827;font-size:.82rem;font-weight:800;text-decoration:none;white-space:nowrap;display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:.55rem .95rem;border-radius:999px;box-shadow:0 6px 18px -6px rgba(245,158,11,.7)}
