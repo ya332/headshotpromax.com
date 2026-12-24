@@ -101,9 +101,11 @@ create table if not exists public.support_tickets (
   message text not null,
   order_id text,
   status text not null default 'open' check (status in ('open','closed')),
+  replies jsonb not null default '[]'::jsonb,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
+alter table public.support_tickets add column if not exists replies jsonb not null default '[]'::jsonb;
 create index if not exists support_tickets_created_idx on public.support_tickets (created_at desc);
 create index if not exists support_tickets_status_idx on public.support_tickets (status);
 alter table public.support_tickets enable row level security;

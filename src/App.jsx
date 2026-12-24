@@ -718,6 +718,73 @@ function MyCreationsPage() {
   );
 }
 
+
+// Clickable ticket thread: expand, read replies, type a reply, close/reopen (admin).
+function TicketCard({ ticket, session, isAdmin = false, onChange }) {
+  const { t } = useI18n();
+  const [open, setOpen] = useState(false);
+  const [reply, setReply] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState('');
+  const [err, setErr] = useState('');
+  const replies = ticket.replies || [];
+  async function call(url, opts) {
+    const r = await fetch(url, { ...opts, headers: { 'Content-Type': 'application/json', ...(await authHeaders(session)) } });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || `Request failed (${r.status})`);
+    return j;
+  }
+  async function sendReply(e) {
+    e.preventDefault(); if (!reply.trim() || busy) return;
+    setBusy(true); setErr(''); setMsg('');
+    try {
+      const url = isAdmin ? `/api/admin/tickets/${ticket.id}/reply` : `/api/support/tickets/${ticket.id}/reply`;
+      const j = await call(url, { method: 'POST', body: JSON.stringify({ message: reply.trim() }) });
+      onChange({ ...ticket, status: isAdmin ? ticket.status : 'open', replies: [...replies, j.reply] });
+      setReply(''); setMsg(t('replySent'));
+    } catch (e2) { setErr(e2.message); }
+    setBusy(false);
+  }
+  async function toggleStatus() {
+    if (busy) return; setBusy(true); setErr(''); setMsg('');
+    const next = ticket.status === 'open' ? 'closed' : 'open';
+    try {
+      await call(`/api/admin/tickets/${ticket.id}`, { method: 'PATCH', body: JSON.stringify({ status: next }) });
+      onChange({ ...ticket, status: next }); setMsg(t('ticketUpdated'));
+    } catch (e2) { setErr(e2.message); }
+    setBusy(false);
+  }
+  return (
+    <section className="creation-card ticket-card">
+      <button type="button" className="ticket-head" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <span><span className={`badge ${ticket.status === 'open' ? 'badge-generating' : 'badge-ready'}`}>{ticket.status}</span>{' '}
+          <strong>{ticket.subject}</strong>{replies.length ? <span className="muted"> · {replies.length} {t('replies')}</span> : ''}<br />
+          <span className="muted">{isAdmin ? `${ticket.email} · ` : ''}{new Date(ticket.created_at).toLocaleString()}{ticket.order_id ? ` · order ${String(ticket.order_id).slice(0, 8)}…` : ''}</span></span>
+        <span className="ticket-toggle">{open ? '▲' : '▼'} {t('clickToOpen')}</span>
+      </button>
+      {open && (<div className="ticket-thread">
+        <div className="ticket-bubble"><strong>{isAdmin ? ticket.email : t('you')}</strong><p className="ticket-message">{ticket.message}</p></div>
+        {replies.map((r) => (
+          <div key={r.id} className={`ticket-bubble ${r.from === 'admin' ? 'ticket-bubble-admin' : ''}`}>
+            <strong>{r.from === 'admin' ? t('supportReply') : t('you')}</strong>
+            <span className="muted"> · {new Date(r.created_at).toLocaleString()}</span>
+            <p className="ticket-message">{r.message}</p>
+          </div>
+        ))}
+        <form className="ticket-reply-form" onSubmit={sendReply}>
+          <textarea rows={3} maxLength={4000} value={reply} onChange={(e) => setReply(e.target.value)} placeholder={t('replyPh')} aria-label={t('reply')} />
+          <div className="ticket-actions">
+            <button className="btn btn-primary" disabled={busy || !reply.trim()} aria-busy={busy}>{busy ? t('sending') : t('sendReply')}</button>
+            {isAdmin && <button type="button" className="btn btn-ghost" disabled={busy} onClick={toggleStatus}>{ticket.status === 'open' ? t('closeTicket') : t('reopenTicket')}</button>}
+          </div>
+        </form>
+        {msg && <p className="green-banner" role="status">{msg}</p>}
+        {err && <p className="error" role="alert">{err}</p>}
+      </div>)}
+    </section>
+  );
+}
+
 function AdminPage() {
   const { t } = useI18n();
   const { session, user, authLoading, authError, supabase } = useAuth();
@@ -764,19 +831,8 @@ function AdminPage() {
               <h2 className="admin-h2">{t('supportTickets')} ({tickets?.length ?? '…'})</h2>
               {tickets?.length === 0 && <p className="muted">{t('noTickets')}</p>}
               {tickets?.map((ticket) => (
-                <section key={ticket.id} className="creation-card ticket-card">
-                  <p><span className={`badge ${ticket.status === 'open' ? 'badge-generating' : 'badge-ready'}`}>{ticket.status}</span>{' '}
-                    <strong>{ticket.subject}</strong><br />
-                    <span className="muted">{ticket.email} · {new Date(ticket.created_at).toLocaleString()}{ticket.order_id ? <> · order <a className="link" href={`/?order=${ticket.order_id}`}>{String(ticket.order_id).slice(0, 8)}…</a></> : ''}</span></p>
-                  <p className="ticket-message">{ticket.message}</p>
-                  <button className="btn btn-ghost" onClick={async () => {
-                    const next = ticket.status === 'open' ? 'closed' : 'open';
-                    const r = await fetch(`/api/admin/tickets/${ticket.id}`, { method: 'PATCH',
-                      headers: { 'Content-Type': 'application/json', ...(await authHeaders(session)) },
-                      body: JSON.stringify({ status: next }) });
-                    if (r.ok) setTickets((prev) => prev.map((x) => x.id === ticket.id ? { ...x, status: next } : x));
-                  }}>{ticket.status === 'open' ? t('closeTicket') : t('reopenTicket')}</button>
-                </section>
+                <TicketCard key={ticket.id} ticket={ticket} session={session} isAdmin
+                  onChange={(updated) => setTickets((prev) => prev.map((x) => x.id === updated.id ? updated : x))} />
               ))}
               <h2 className="admin-h2">{t('orders')} ({data.orders.length})</h2>
               <div className="table-wrap"><table className="logs-table">
@@ -897,12 +953,8 @@ function SupportPage() {
           <>
             <h2 className="admin-h2">{t('yourTickets')}</h2>
             {mine.map((ticket) => (
-              <section key={ticket.id} className="creation-card ticket-card">
-                <p><span className={`badge ${ticket.status === 'open' ? 'badge-generating' : 'badge-ready'}`}>{ticket.status}</span>{' '}
-                  <strong>{ticket.subject}</strong><br />
-                  <span className="muted">{new Date(ticket.created_at).toLocaleString()}</span></p>
-                <p className="ticket-message">{ticket.message}</p>
-              </section>
+              <TicketCard key={ticket.id} ticket={ticket} session={session}
+                onChange={(updated) => setMine((prev) => prev.map((x) => x.id === updated.id ? updated : x))} />
             ))}
           </>
         )}
