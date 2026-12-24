@@ -188,6 +188,8 @@ function hydrateOrder(row) {
     generation_provider: meta.generation_provider || null,
     modal_job_id: meta.modal_job_id || null,
     kaggle_kernel: meta.kaggle_kernel || null,
+    kaggle_queued_at: meta.kaggle_queued_at || null,
+    kaggle_pushed_at: meta.kaggle_pushed_at || null,
     legal_accepted_at: meta.legal_accepted_at || null,
     legal_version: meta.legal_version || null,
     selfies_deleted_at: meta.selfies_deleted_at || null,
@@ -202,8 +204,17 @@ function hydrateOrder(row) {
 export const displayStatus = (o) => o?.status === 'failed' ? 'failed'
   : (o?.status === 'ready' || o?.result_paths?.length) ? 'completed' : 'generating';
 const GENERATION_TIMEOUT_MS = (Number(process.env.GENERATION_TIMEOUT_MIN) || 90) * 60_000;
+async function listOrders(limit = 100) {
+  if (!supabase) return [...demoOrders.values()];
+  const { data } = await supabase.from('orders').select('*').order('created_at', { ascending: false }).limit(limit);
+  return (data || []).map(hydrateOrder);
+}
 async function failIfStale(order) {
   if (!order || !['paid', 'queued_for_generation', 'generating'].includes(order.status)) return order;
+  // Held in our server-side Kaggle queue: waiting for the single Kaggle
+  // slot is not a stall. The active order's watchdog frees the slot and
+  // advanceKaggleQueue() then pushes this one (fresh signed URLs then).
+  if (isHeldKaggleOrder(order)) return order;
   const since = Date.parse(order.updated_at || order.created_at) || 0;
   if (!since || Date.now() - since < GENERATION_TIMEOUT_MS) return order;
   await logEvent(order.id, 'generation_timeout', `No result within ${GENERATION_TIMEOUT_MS / 60000} min; marked failed by watchdog`).catch(() => {});
@@ -214,12 +225,10 @@ async function failIfStale(order) {
 }
 async function watchdogSweep() {
   try {
-    let rows = [];
-    if (supabase) {
-      const { data } = await supabase.from('orders').select('*').order('created_at', { ascending: false }).limit(100);
-      rows = (data || []).map(hydrateOrder);
-    } else rows = [...demoOrders.values()];
+    const rows = await listOrders(100);
     for (const o of rows) await failIfStale(o);
+    // A watchdog-failed Kaggle order frees the single slot for held orders.
+    await advanceKaggleQueue('watchdog', { force: true });
   } catch (e) { console.error('[watchdog]', e.message); }
 }
 setInterval(watchdogSweep, 5 * 60_000).unref?.();
@@ -230,6 +239,8 @@ function toDbOrder(order) {
   delete payload.generation_provider;
   delete payload.modal_job_id;
   delete payload.kaggle_kernel;
+  delete payload.kaggle_queued_at;
+  delete payload.kaggle_pushed_at;
   delete payload.presentation; // metadata only; live table has no such column
   delete payload.generation_mode; // metadata only
   delete payload.legal_accepted_at; delete payload.legal_version; delete payload.selfies_deleted_at; delete payload.refund_status; delete payload.refund_requested_at; delete payload.guest; delete payload.unlocked; delete payload.unlock_kind; delete payload.client_request_id; delete payload.retry;
@@ -241,6 +252,8 @@ function toDbOrder(order) {
     ...(order.generation_provider ? { generation_provider: order.generation_provider } : {}),
     ...(order.modal_job_id ? { modal_job_id: order.modal_job_id } : {}),
     ...(order.kaggle_kernel ? { kaggle_kernel: order.kaggle_kernel } : {}),
+    ...(order.kaggle_queued_at ? { kaggle_queued_at: order.kaggle_queued_at } : {}),
+    ...(order.kaggle_pushed_at ? { kaggle_pushed_at: order.kaggle_pushed_at } : {}),
     ...(order.legal_accepted_at ? { legal_accepted_at: order.legal_accepted_at } : {}),
     ...(order.legal_version ? { legal_version: order.legal_version } : {}),
     ...(order.selfies_deleted_at ? { selfies_deleted_at: order.selfies_deleted_at } : {}),
@@ -250,6 +263,11 @@ function toDbOrder(order) {
     ...(order.unlock_kind ? { unlock_kind: order.unlock_kind } : {}),
     ...(order.client_request_id ? { client_request_id: order.client_request_id } : {}),
     app_status: order.status };
+  // Explicit null clears a metadata field (e.g. kaggle_queued_at once the
+  // kernel is actually pushed, kaggle_kernel when an order is re-held).
+  for (const f of ['generation_provider', 'modal_job_id', 'kaggle_kernel', 'kaggle_queued_at', 'kaggle_pushed_at']) {
+    if (order[f] === null) delete payload.metadata[f];
+  }
   // Normalize any legacy bare marker to a per-order unique value.
   if (['admin', 'demo', 'promo'].includes(payload.stripe_session_id)) {
     payload.stripe_session_id = `${payload.stripe_session_id}:${payload.id}`;
@@ -540,6 +558,9 @@ async function triggerKaggleGeneration(order) {
     body: JSON.stringify({
       slug, newTitle: slugName, text: source, language: 'python',
       kernelType: 'script', isPrivate: true, enableGpu: true,
+      // 90 min cap (Kaggle default reservation is 12h): a hung/queued
+      // kernel must not hold a GPU session slot, matching our watchdog.
+      timeout: 5400,
       enableInternet: true, machineShape: 'NvidiaTeslaT4',
       // Weight cache: attached Kaggle models mount read-only under
       // /kaggle/input, skipping the ~6.5GB HF SDXL download per order.
@@ -566,17 +587,108 @@ async function triggerKaggleGeneration(order) {
   await logEvent(order.id, 'generation_started',
     `Kaggle kernel ${slug} mode=${normalizeGenerationMode(order.generation_mode)} (${selfieUrls.length} selfies, ${order.style}/${order.background}/${order.outfit}/${order.presentation || 'unspecified'})`);
   return updateOrder(order.id, { status: 'generating', error: null,
-    generation_provider: 'kaggle', kaggle_kernel: slug });
+    generation_provider: 'kaggle', kaggle_kernel: slug,
+    kaggle_pushed_at: new Date().toISOString(), kaggle_queued_at: null });
 }
 
+
+// ---------- Kaggle serialization: max 1 Kaggle order in flight ----------
+// Kaggle allows only 2 concurrent GPU batch sessions per account and a
+// queued kernel never starts while slots are held (2026-12-24: two orders
+// sat queued 30-45 min, quota fine). So we serialize server-side: extra
+// Kaggle orders are held in DB as queued_for_generation (user still sees
+// Generating) and pushed only after the in-flight order's callback,
+// failure, or watchdog timeout. Signed selfie URLs are minted inside
+// triggerKaggleGeneration at actual push time, never while held, so they
+// cannot expire in our queue. Single Render instance: an in-process lock
+// serializes the check-and-push decision; DB metadata is the durable
+// state across restarts (boot/poll/watchdog advance the queue).
+function isHeldKaggleOrder(o) {
+  return Boolean(o) && o.status === 'queued_for_generation' && !o.kaggle_pushed_at &&
+    Boolean(o.kaggle_queued_at || o.generation_provider === 'kaggle');
+}
+function isActiveKaggleOrder(o) {
+  return Boolean(o) && ['paid', 'queued_for_generation', 'generating'].includes(o.status) &&
+    !isHeldKaggleOrder(o) &&
+    Boolean(o.kaggle_kernel || o.kaggle_pushed_at ||
+      (o.generation_provider === 'kaggle' && o.status === 'generating'));
+}
+const kaggleQueuedTime = (o) => Date.parse(o.kaggle_queued_at || o.created_at) || 0;
+let kaggleLock = Promise.resolve();
+function withKaggleLock(fn) {
+  const run = kaggleLock.then(() => fn());
+  kaggleLock = run.then(() => {}, () => {});
+  return run;
+}
+async function enqueueOrPushKaggle(orderInput) {
+  return withKaggleLock(async () => {
+    const order = await getOrder(orderInput.id).catch(() => null) || orderInput;
+    if (['ready', 'failed'].includes(order.status)) return order;
+    // Already pushed to Kaggle (duplicate checkout/webhook/poll): never
+    // push the same order twice. Retry clears kaggle_kernel first.
+    if (isActiveKaggleOrder(order) && order.kaggle_kernel) return order;
+    const rows = await listOrders(100);
+    const actives = [];
+    for (const o of rows) {
+      if (o.id === order.id || !isActiveKaggleOrder(o)) continue;
+      const checked = await failIfStale(o).catch(() => o);
+      if (isActiveKaggleOrder(checked)) actives.push(checked);
+    }
+    const heldAhead = rows.filter((o) => o.id !== order.id && isHeldKaggleOrder(o) &&
+      (!order.kaggle_queued_at || kaggleQueuedTime(o) < kaggleQueuedTime(order) ||
+        (kaggleQueuedTime(o) === kaggleQueuedTime(order) && o.id < order.id)));
+    if (!actives.length && !heldAhead.length) {
+      return triggerKaggleGeneration(order); // mints signed URLs now
+    }
+    if (isHeldKaggleOrder(order)) return order;
+    const held = await updateOrder(order.id, { status: 'queued_for_generation', error: null,
+      generation_provider: 'kaggle', kaggle_kernel: null, kaggle_pushed_at: null,
+      kaggle_queued_at: new Date().toISOString() });
+    await logEvent(order.id, 'kaggle_queued',
+      `Held in server queue (${actives.length} Kaggle order in flight, ${heldAhead.length} ahead); pushes when the slot frees`);
+    return held;
+  });
+}
+let lastKaggleAdvanceAt = 0;
+async function advanceKaggleQueue(reason = 'advance', { force = false } = {}) {
+  if (!kaggleReady) return null;
+  const now = Date.now();
+  if (!force && now - lastKaggleAdvanceAt < 15_000) return null;
+  lastKaggleAdvanceAt = now;
+  try {
+    const rows = await listOrders(100);
+    for (const o of rows) {
+      if (!isActiveKaggleOrder(o)) continue;
+      const checked = await failIfStale(o).catch(() => o);
+      if (isActiveKaggleOrder(checked)) return null; // slot still busy
+    }
+    const held = rows.filter(isHeldKaggleOrder)
+      .sort((a, b) => kaggleQueuedTime(a) - kaggleQueuedTime(b) || String(a.id).localeCompare(String(b.id)));
+    if (!held.length) return null;
+    await logEvent(held[0].id, 'kaggle_queue_advance', `Kaggle slot free (${reason}); pushing held order`);
+    // Full provider cascade for the held order: Kaggle push under the
+    // lock, existing retry/Cloudflare fallback if the push itself fails.
+    return await triggerGeneration(held[0]);
+  } catch (e) {
+    console.error('[kaggle-queue]', e.message);
+    return null;
+  }
+}
+function scheduleKaggleAdvance(reason) {
+  setImmediate(() => { advanceKaggleQueue(reason, { force: true }).catch(() => {}); });
+}
 
 const generationInFlight = new Set();
 async function triggerGeneration(order) {
   if (order.status === 'ready' && order.result_paths?.length) return order;
   if (generationInFlight.has(order.id)) return order; // duplicate checkout/webhook
   generationInFlight.add(order.id);
-  try { return await triggerGenerationInner(order); }
-  finally { generationInFlight.delete(order.id); }
+  try {
+    const result = await triggerGenerationInner(order);
+    // Terminal result frees the Kaggle slot for the next held order.
+    if (result && ['ready', 'failed'].includes(result.status)) scheduleKaggleAdvance('generation-terminal');
+    return result;
+  } finally { generationInFlight.delete(order.id); }
 }
 async function triggerGenerationInner(order) {
   // Provider preference: Modal (clean paid GPU) > Kaggle (free T4) >
@@ -587,7 +699,9 @@ async function triggerGenerationInner(order) {
   // face-preserve edit fallback. Modal pipeline is LoRA-only, skip it.
   // LoRA: Modal > Kaggle > Cloudflare as before.
   if (mode !== 'face_tower' && modalReady) attempts.push(['modal', triggerModalGeneration]);
-  if (kaggleReady) attempts.push(['kaggle', triggerKaggleGeneration]);
+  // Kaggle goes through the serialization gate: held orders return
+  // queued_for_generation here and must NOT cascade to Cloudflare.
+  if (kaggleReady) attempts.push(['kaggle', enqueueOrPushKaggle]);
   for (const [name, fn] of attempts) {
     try { return await fn(order); }
     catch (firstErr) {
@@ -638,6 +752,7 @@ async function handleGenerationCallback(provider, req, res) {
   const order = await getOrder(order_id);
   if (!order) return res.status(404).json({ error: 'Order not found.' });
   if (order.status === 'ready' && order.result_paths?.length) {
+    scheduleKaggleAdvance('callback-idempotent');
     return res.json({ ok: true, idempotent: true }); // callback retry
   }
   try {
@@ -646,6 +761,7 @@ async function handleGenerationCallback(provider, req, res) {
       await updateOrder(order_id, { status: 'failed',
         error: `Generation failed. Your selfies were deleted for privacy — please create a new order and re-upload, or contact support for a refund. ${error || ''}`.slice(0, 500) });
       await deleteSelfies(order_id);
+      scheduleKaggleAdvance('callback-failed');
       return res.json({ ok: true });
     }
     if (!supabase) return res.status(503).json({ error: 'Supabase not configured.' });
@@ -665,6 +781,7 @@ async function handleGenerationCallback(provider, req, res) {
       result_paths: resultPaths, error: null, generation_provider: provider });
     await deleteSelfies(order_id);
     await sendReadyEmail(ready);
+    scheduleKaggleAdvance('callback-ready');
     res.json({ ok: true, delivered: resultPaths.length });
   } catch (e) {
     console.error(`[${provider}/callback]`, e);
@@ -744,6 +861,8 @@ app.get('/api/health', (req, res) => {
     generationProvider,
     modalConfigured: modalReady,
     kaggleConfigured: kaggleReady,
+    kaggleTimeoutSec: 5400,
+    kaggleSerialized: true,
     cloudflareConfigured: cloudflareReady,
     packSize: PACK_SIZE,
     generationModes: ALLOWED.generation_mode,
@@ -1054,7 +1173,7 @@ app.post('/api/orders/:id/retry', rateLimit(3, 60_000), async (req, res) => {
   if (order.status !== 'failed' || !order.stripe_session_id) return res.status(409).json({ error: 'Only a failed paid order can be retried.' });
   if (!order.upload_paths?.length) return res.status(409).json({ error: 'Your selfies were deleted after generation for privacy, so this order cannot be retried. Please create a new order and re-upload, or contact support for a refund.' });
   await logEvent(order.id, 'retry_requested', 'Customer retried failed generation');
-  try { await updateOrder(order.id, { status: 'paid', result_paths: [], retry: true }); const o = await triggerGeneration(await getOrder(order.id)); res.json({ status: o.status }); }
+  try { await updateOrder(order.id, { status: 'paid', result_paths: [], retry: true, generation_provider: null, kaggle_kernel: null, kaggle_pushed_at: null, kaggle_queued_at: null }); const o = await triggerGeneration(await getOrder(order.id)); res.json({ status: o.status }); }
   catch(e){ console.error('[retry]',e); res.status(500).json({ error: 'Retry failed. Please contact support.' }); }
 });
 
@@ -1063,10 +1182,18 @@ app.get('/api/orders/:id', rateLimit(120, 60_000), async (req, res) => {
   if (!order) return res.status(404).json({ error: 'Order not found.' });
   order = await failIfStale(order).catch(() => order);
   try {
-    // Orders queued before a provider was configured start once one is.
-    if (order.status === 'queued_for_generation' && generationReady && order.stripe_session_id && !polling.has(order.id)) {
+    if (isHeldKaggleOrder(order)) {
+      // Held in our Kaggle queue: advance if the slot freed (e.g. callback
+      // landed while this server was redeploying), then re-read status.
+      await advanceKaggleQueue('order-poll', { force: true });
+      order = await getOrder(order.id).catch(() => null) || order;
+    } else if (order.status === 'queued_for_generation' && generationReady && order.stripe_session_id && !polling.has(order.id)) {
+      // Orders queued before a provider was configured start once one is.
       polling.add(order.id);
-      try { order = await triggerGeneration(order); } finally { polling.delete(order.id); } }
+      try { order = await triggerGeneration(order); } finally { polling.delete(order.id); }
+    } else {
+      advanceKaggleQueue('order-poll').catch(() => {}); // throttled
+    }
   } catch (err) { console.error('[poll]', err); }
 
   let results = [];
@@ -1134,6 +1261,7 @@ app.get('/api/my/orders', rateLimit(60, 60_000), requireAuth, async (req, res) =
       return true;
     });
     orders = await Promise.all(orders.map((o) => failIfStale(o).catch(() => o)));
+    advanceKaggleQueue('my-orders').catch(() => {}); // throttled, fire-and-forget
     const out = [];
     for (const o of orders) {
       let results = [];
@@ -1452,4 +1580,7 @@ app.use((err, req, res, next) => {
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) app.listen(PORT, () => {
   console.log(`HeadshotProMax server on :${PORT} (supabase=${Boolean(supabase)}, stripe=${Boolean(stripe)}, generation=${generationProvider})`);
+  // Restart/redeploy recovery: push a held Kaggle order if the slot is
+  // free. In-flight kernels are untouched (active check above).
+  scheduleKaggleAdvance('boot');
 });
