@@ -55,7 +55,12 @@ const ALLOWED = {
   style: ['corporate','creative','linkedin','executive'],
   background: ['studio gray','soft white','office blur','outdoor city','warm beige'],
   outfit: ['business suit','blazer and shirt','smart casual sweater','black turtleneck','button-down shirt'],
+  presentation: ['man','woman','non-binary'],
 };
+// Presentation is user-selected (required at order creation), never assumed.
+// Legacy orders without it generate as neutral 'person'.
+export const presentationSubject = (p) => p === 'man' ? 'man' : p === 'woman' ? 'woman' : 'person';
+export const presentationNegative = (p) => p === 'man' ? 'woman, female, feminine, different gender presentation' : p === 'woman' ? 'man, male, masculine, different gender presentation' : 'different gender presentation';
 // In-memory per-IP rate limiter (single Render instance; move to Redis if scaled).
 const rateBuckets = new Map();
 function rateLimit(max, windowMs) {
@@ -150,6 +155,7 @@ function hydrateOrder(row) {
     style: row.style || meta.style || 'corporate',
     background: row.background || meta.background || 'studio gray',
     outfit: row.outfit || meta.outfit || 'business suit',
+    presentation: ALLOWED.presentation.includes(row.presentation) ? row.presentation : (ALLOWED.presentation.includes(meta.presentation) ? meta.presentation : null),
     checkout_kind: meta.checkout_kind || (isAdminMarker(row.stripe_session_id) ? 'admin' : null),
     generation_provider: meta.generation_provider || null,
     modal_job_id: meta.modal_job_id || null,
@@ -162,8 +168,10 @@ function toDbOrder(order) {
   delete payload.generation_provider;
   delete payload.modal_job_id;
   delete payload.kaggle_kernel;
+  delete payload.presentation; // metadata only; live table has no such column
   payload.metadata = { ...(order.metadata || {}),
     style: order.style, background: order.background, outfit: order.outfit,
+    ...(order.presentation ? { presentation: order.presentation } : {}),
     ...(order.checkout_kind ? { checkout_kind: order.checkout_kind } : {}),
     ...(order.generation_provider ? { generation_provider: order.generation_provider } : {}),
     ...(order.modal_job_id ? { modal_job_id: order.modal_job_id } : {}),
@@ -260,7 +268,8 @@ async function generateOne(order, selfieBuffers, i, backgrounds) {
   // Edit-only prompt: identity preservation beats style. Lower guidance (2.5)
   // keeps the model closer to the reference selfies instead of inventing a
   // new, beautified person.
-  const prompt = `Edit the reference photos into a professional headshot. This is a photo edit of the exact same person, not a new person and not a lookalike. Preserve their identity exactly: same face shape, eyes, eyebrows, nose, mouth, ears, jawline, beard shape, beard color and density, hairline, hairstyle, hair color, skin tone, skin texture, age and body build. Keep the same head angle and a natural expression. Do not beautify, do not slim the face or body, do not smooth or airbrush the skin, do not change the age, do not make them look like a model or a different individual. Change ONLY these three things: replace the background with a ${BG_PROMPT[bg] || BG_PROMPT['studio gray']}, replace the outfit with a ${order.outfit}, and use soft, even studio lighting. ${order.style} style, head and shoulders portrait, photorealistic, natural skin texture, sharp focus.`;
+  const subject = presentationSubject(order.presentation);
+  const prompt = `Edit the reference photos into a professional headshot of the exact same ${subject}. This is a photo edit of the exact same ${subject}, not a new person and not a lookalike. Keep the same gender presentation as the reference photos; do not turn them into a ${order.presentation === 'man' ? 'woman' : order.presentation === 'woman' ? 'man' : 'different presentation'}. Avoid: ${presentationNegative(order.presentation)}. Preserve their identity exactly: same face shape, eyes, eyebrows, nose, mouth, ears, jawline, beard shape, beard color and density, hairline, hairstyle, hair color, skin tone, skin texture, age and body build. Keep the same head angle and a natural expression. Do not beautify, do not slim the face or body, do not smooth or airbrush the skin, do not change the age, do not make them look like a model or a different individual. Change ONLY these three things: replace the background with a ${BG_PROMPT[bg] || BG_PROMPT['studio gray']}, replace the outfit with a ${order.outfit}, and use soft, even studio lighting. ${order.style} style, head and shoulders portrait, photorealistic, natural skin texture, sharp focus.`;
   const form = buildCloudflareForm({ prompt, imageBuffers: smallRefs, seed: 1000 + i, guidance: 2.5 });
   const res = await fetch(`https://api.cloudflare.com/client/v4/accounts/${process.env.CLOUDFLARE_ACCOUNT_ID}/ai/run/${CF_MODEL}`, {
     method: 'POST',
@@ -279,7 +288,7 @@ async function triggerCloudflareGeneration(order) {
     return updateOrder(order.id, { status: 'queued_for_generation' });
   }
   if (!supabase) throw new Error('Supabase is required for generation (selfie storage).');
-  await logEvent(order.id, 'generation_started', `${PACK_SIZE} headshots, ${order.style}/${order.background}/${order.outfit}`);
+  await logEvent(order.id, 'generation_started', `${PACK_SIZE} headshots, ${order.style}/${order.background}/${order.outfit}/${order.presentation || 'unspecified'}`);
   await updateOrder(order.id, { status: 'generating', error: null, generation_provider: 'cloudflare' });
   const { data: files } = await supabase.storage.from('selfies').list(order.id);
   const selfiePaths = (files || []).map((f) => `${order.id}/${f.name}`).sort();
@@ -344,7 +353,7 @@ async function triggerModalGeneration(order) {
     method: 'POST', headers,
     body: JSON.stringify({
       order_id: order.id, selfie_urls: selfieUrls,
-      style: order.style, background: order.background, outfit: order.outfit,
+      style: order.style, background: order.background, outfit: order.outfit, presentation: order.presentation || null,
       pack_size: PACK_SIZE, callback_url: `${APP_URL}/api/modal/callback`,
     }),
   });
@@ -353,7 +362,7 @@ async function triggerModalGeneration(order) {
     throw new Error(`Modal submit failed ${res.status}: ${JSON.stringify(body).slice(0, 300)}`);
   }
   await logEvent(order.id, 'generation_started',
-    `Modal LoRA job ${body.job_id || '?'} (${selfieUrls.length} selfies, ${order.style}/${order.background}/${order.outfit})`);
+    `Modal LoRA job ${body.job_id || '?'} (${selfieUrls.length} selfies, ${order.style}/${order.background}/${order.outfit}/${order.presentation || 'unspecified'})`);
   return updateOrder(order.id, { status: 'generating', error: null,
     generation_provider: 'modal', modal_job_id: body.job_id || null });
 }
@@ -391,7 +400,7 @@ async function triggerKaggleGeneration(order) {
   const template = fs.readFileSync(path.join(__dirname, '..', 'kaggle_app', 'kernel.py'), 'utf8');
   const source = buildKaggleKernelSource(template, {
     order_id: order.id, selfie_urls: selfieUrls,
-    style: order.style, background: order.background, outfit: order.outfit,
+    style: order.style, background: order.background, outfit: order.outfit, presentation: order.presentation || null,
     pack_size: PACK_SIZE, callback_url: `${APP_URL}/api/kaggle/callback`,
     webhook_secret: secret,
   });
@@ -430,7 +439,7 @@ async function triggerKaggleGeneration(order) {
     throw new Error(`Kaggle push failed ${res.status}: ${JSON.stringify(body).slice(0, 300)}`);
   }
   await logEvent(order.id, 'generation_started',
-    `Kaggle LoRA kernel ${slug} (${selfieUrls.length} selfies, ${order.style}/${order.background}/${order.outfit})`);
+    `Kaggle LoRA kernel ${slug} (${selfieUrls.length} selfies, ${order.style}/${order.background}/${order.outfit}/${order.presentation || 'unspecified'})`);
   return updateOrder(order.id, { status: 'generating', error: null,
     generation_provider: 'kaggle', kaggle_kernel: slug });
 }
@@ -571,7 +580,7 @@ app.get('/api/health', (req, res) => {
 });
 
 app.post('/api/orders', rateLimit(10, 60_000), requireAuth, async (req, res) => {
-  const { style = 'corporate', background = 'studio gray', outfit = 'business suit' } = req.body || {};
+  const { style = 'corporate', background = 'studio gray', outfit = 'business suit', presentation } = req.body || {};
   // Logged-in orders are linked to the account and use the account email.
   const email = req.user.email; // account email only; no email field in UI
   if (!email || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
@@ -580,6 +589,9 @@ app.post('/api/orders', rateLimit(10, 60_000), requireAuth, async (req, res) => 
   if (!ALLOWED.style.includes(style) || !ALLOWED.background.includes(background) || !ALLOWED.outfit.includes(outfit)) {
     return res.status(400).json({ error: 'Invalid style, background or outfit.' });
   }
+  if (!ALLOWED.presentation.includes(presentation)) {
+    return res.status(400).json({ error: 'Please select how you present: man, woman, or non-binary.' });
+  }
   const order = {
     id: crypto.randomUUID(),
     email,
@@ -587,6 +599,7 @@ app.post('/api/orders', rateLimit(10, 60_000), requireAuth, async (req, res) => 
     style,
     background,
     outfit,
+    presentation,
     status: 'created',
     amount_cents: PRICE_CENTS,
     created_at: new Date().toISOString(),
@@ -594,7 +607,7 @@ app.post('/api/orders', rateLimit(10, 60_000), requireAuth, async (req, res) => 
   };
   try {
     await saveOrder(order);
-    await logEvent(order.id, 'order_created', `${email} ${style}/${background}/${outfit}${req.user ? ' (logged in)' : ''}`);
+    await logEvent(order.id, 'order_created', `${email} ${style}/${background}/${outfit}/${presentation}${req.user ? ' (logged in)' : ''}`);
     res.status(201).json({ order: { ...order, email: maskEmail(order.email) } });
   } catch (err) {
     console.error('[orders] create failed:', err.code || '', err.message, err.details || '', err.hint || '');
@@ -743,6 +756,7 @@ app.get('/api/orders/:id', rateLimit(120, 60_000), async (req, res) => {
       style: order.style,
       background: order.background,
       outfit: order.outfit,
+      presentation: order.presentation || null,
       status: order.status,
       amount_cents: order.amount_cents,
       created_at: order.created_at,
@@ -777,7 +791,7 @@ app.get('/api/my/orders', rateLimit(60, 60_000), requireAuth, async (req, res) =
         }
       }
       out.push({ id: o.id, email: o.email, status: o.status, style: o.style,
-        background: o.background, outfit: o.outfit, amount_cents: o.amount_cents,
+        background: o.background, outfit: o.outfit, presentation: o.presentation || null, amount_cents: o.amount_cents,
         uploads: o.upload_paths?.length || 0, results,
         created_at: o.created_at, updated_at: o.updated_at });
     }
@@ -904,7 +918,7 @@ app.get('/api/admin/logs', rateLimit(30, 60_000), requireAdmin, async (req, res)
     res.json({
       orders: orders.map((o) => ({
         id: o.id, email: o.email, user_id: o.user_id || null, status: o.status,
-        style: o.style, background: o.background, outfit: o.outfit,
+        style: o.style, background: o.background, outfit: o.outfit, presentation: o.presentation || null,
         amount_cents: o.amount_cents,
         admin: o.checkout_kind === 'admin' || isAdminMarker(o.stripe_session_id),
         paid: ['paid','generating','ready','queued_for_generation'].includes(o.status) && Boolean(o.stripe_session_id),

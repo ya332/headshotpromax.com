@@ -80,6 +80,19 @@ NEGATIVE = (
     "different person, ugly, disfigured"
 )
 
+# Presentation is user-selected per order (man/woman/non-binary), never
+# assumed. Missing/invalid (legacy) -> neutral person. A bare "sks person"
+# caption/prompt let SDXL's headshot prior drift gender (2026-12-24).
+def _subject_for(presentation):
+    return {"man": "man", "woman": "woman"}.get(presentation, "person")
+
+def _negative_for(presentation):
+    if presentation == "man":
+        return ", woman, female, feminine, different gender presentation"
+    if presentation == "woman":
+        return ", man, male, masculine, different gender presentation"
+    return ", different gender presentation"
+
 
 def _check_secret(header_value: str | None) -> bool:
     expected = os.environ.get("WEBHOOK_SECRET", "")
@@ -105,6 +118,7 @@ def submit(payload: dict, x_webhook_secret: str | None = None):
         style=payload.get("style", "corporate"),
         background=payload.get("background", "studio gray"),
         outfit=payload.get("outfit", "business suit"),
+        presentation=payload.get("presentation"),
         pack_size=max(1, min(12, int(payload.get("pack_size", 8)))),
         callback_url=callback_url,
     )
@@ -132,7 +146,7 @@ def _download_selfies(urls, dest_dir):
     return paths
 
 
-def _train_lora(selfie_paths, out_dir):
+def _train_lora(selfie_paths, out_dir, presentation=None):
     """DreamBooth LoRA on SDXL UNet. Latents + text embeddings are cached
     up front, so each step is just UNet forward/backward (batch 1,
     gradient checkpointing) — fits a 16 GB T4."""
@@ -159,7 +173,7 @@ def _train_lora(selfie_paths, out_dir):
         m.to(device, dtype=dtype).eval()
         m.requires_grad_(False)
 
-    prompt = f"a photo of {TRIGGER} person"
+    prompt = f"a photo of {TRIGGER} {_subject_for(presentation)}"
     with torch.no_grad():
         latents = []
         for p in selfie_paths:
@@ -216,7 +230,7 @@ def _train_lora(selfie_paths, out_dir):
     print("[train] done", flush=True)
 
 
-def _generate(lora_dir, style, background, outfit, pack_size):
+def _generate(lora_dir, style, background, outfit, pack_size, presentation=None):
     import torch
     from diffusers import AutoencoderKL, StableDiffusionXLPipeline
 
@@ -244,7 +258,7 @@ def _generate(lora_dir, style, background, outfit, pack_size):
         pipe.load_lora_weights(lora_dir)
         _adapter = "default_0"
     try:
-        pipe.set_adapters([_adapter], adapter_weights=[0.9])
+        pipe.set_adapters([_adapter], adapter_weights=[1.0])
     except Exception:
         pass
     backgrounds = [background] + [b for b in BG_PROMPT if b != background]
@@ -252,12 +266,13 @@ def _generate(lora_dir, style, background, outfit, pack_size):
     for i in range(pack_size):
         bg = BG_PROMPT[backgrounds[i % len(backgrounds)]]
         prompt = (
-            f"{STYLE_PROMPT.get(style, STYLE_PROMPT['corporate'])} of {TRIGGER} person, "
+            f"{STYLE_PROMPT.get(style, STYLE_PROMPT['corporate'])} of {TRIGGER} {_subject_for(presentation)}, "
+            f"the same {_subject_for(presentation)}, same gender presentation, "
             f"wearing a {outfit}, {bg}, head and shoulders, looking at camera, "
             "natural expression, soft studio lighting, photorealistic, "
             "natural skin texture, sharp focus, 85mm portrait lens"
         )
-        img = pipe(prompt, negative_prompt=NEGATIVE, width=768, height=1024,
+        img = pipe(prompt, negative_prompt=NEGATIVE + _negative_for(presentation), width=768, height=1024,
                    num_inference_steps=30, guidance_scale=6.0,
                    generator=torch.Generator("cuda").manual_seed(1000 + i)).images[0]
         buf = io.BytesIO()
@@ -293,15 +308,15 @@ def _callback(callback_url, payload):
     timeout=3600,
     scaledown_window=60,
 )
-def train_and_generate(order_id, selfie_urls, style, background, outfit, pack_size, callback_url):
+def train_and_generate(order_id, selfie_urls, style, background, outfit, pack_size, callback_url, presentation=None):
     work = tempfile.mkdtemp(prefix=f"hpm-{order_id}-")
     started = time.time()
     try:
         selfie_paths = _download_selfies(selfie_urls, work)
         print(f"[job] order={order_id} selfies={len(selfie_paths)}", flush=True)
         lora_dir = os.path.join(work, "lora")
-        _train_lora(selfie_paths, lora_dir)
-        images = _generate(lora_dir, style, background, outfit, pack_size)
+        _train_lora(selfie_paths, lora_dir, presentation)
+        images = _generate(lora_dir, style, background, outfit, pack_size, presentation)
         ok = _callback(callback_url, {
             "order_id": order_id, "status": "ready", "images_b64": images,
             "provider": "modal", "elapsed_seconds": round(time.time() - started),

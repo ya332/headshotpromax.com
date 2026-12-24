@@ -6,7 +6,7 @@ Pushed per order by the Render server as a PRIVATE Kaggle script kernel
 config by replacing the ORDER_CONFIG placeholder line below; for manual
 runs set env HPM_ORDER_CONFIG to a JSON string instead.
 
-Config: {order_id, selfie_urls (signed, 2h), style, background, outfit,
+Config: {order_id, selfie_urls (signed, 2h), style, background, outfit, presentation,
 pack_size, callback_url, webhook_secret}
 
 SECURITY: the injected config (signed selfie URLs + webhook secret) lives
@@ -42,7 +42,20 @@ VAE_MODEL = "madebyollin/sdxl-vae-fp16-fix"
 # so discover by structure, never hardcode. HF ids remain the fallback.
 KAGGLE_INPUT_ROOT = os.environ.get("HPM_KAGGLE_INPUT_ROOT", "/kaggle/input")
 TRIGGER = "sks"
-SUBJECT = os.environ.get("HPM_SUBJECT", "man")  # TODO: per-order gender field before selling; admin test is a man
+# Presentation is user-selected per order (man/woman/non-binary), never
+# hardcoded or assumed. Missing/invalid (legacy/manual) -> neutral person.
+# Diagnosis 2026-12-24: training caption + generation prompt said only
+# "sks person" with no gender anchor and no opposite-gender negative, so
+# SDXL's prior for corporate/linkedin headshots drifted female for a man.
+def subject_for(presentation):
+    return {"man": "man", "woman": "woman"}.get(presentation, "person")
+
+def negative_for(presentation):
+    if presentation == "man":
+        return ", woman, female, feminine, different gender presentation"
+    if presentation == "woman":
+        return ", man, male, masculine, different gender presentation"
+    return ", different gender presentation"
 TRAIN_STEPS = 550  # batch 2 => 1100 samples seen (was 900x1)
 TRAIN_BATCH = 2
 GEN_STEPS = 25  # was 30; SDXL quality plateau, -17% gen time
@@ -200,7 +213,7 @@ def download_selfies(urls, dest_dir):
     return paths
 
 
-def train_lora(selfie_paths, out_dir):
+def train_lora(selfie_paths, out_dir, presentation=None):
     import numpy as np
     import torch
     import torch.nn.functional as F
@@ -220,7 +233,9 @@ def train_lora(selfie_paths, out_dir):
     for m in (vae, text_encoder, text_encoder_2):
         m.to(device).to(dtype).eval()  # cast on GPU; CPU cast took ~4min
         m.requires_grad_(False)
-    prompt = f"a photo of {TRIGGER} {SUBJECT}"
+    subject = subject_for(presentation)
+    prompt = f"a photo of {TRIGGER} {subject}"
+    print(f"[identity] presentation={presentation or 'unspecified'} caption={prompt!r}", flush=True)
     with torch.no_grad():
         latents = []
         for p in selfie_paths:
@@ -301,7 +316,7 @@ def _optional(label, fn, *args, **kwargs):
         return False
 
 
-def generate(lora_dir, style, background, outfit, pack_size):
+def generate(lora_dir, style, background, outfit, pack_size, presentation=None):
     import torch
     from diffusers import AutoencoderKL, StableDiffusionXLPipeline
 
@@ -348,17 +363,19 @@ def generate(lora_dir, style, background, outfit, pack_size):
     if not present:
         raise RuntimeError("LoRA adapter did not load (no adapters present); refusing base-model generation")
     if hasattr(pipe, "set_adapters"):
-        pipe.set_adapters([adapter], adapter_weights=[0.9])
+        pipe.set_adapters([adapter], adapter_weights=[1.0])  # full LoRA identity weight (was 0.9)
     backgrounds = [background] + [b for b in BG_PROMPT if b != background]
     images_b64 = []
     for i in range(pack_size):
         bg = BG_PROMPT[backgrounds[i % len(backgrounds)]]
+        subject = subject_for(presentation)
         prompt = (
-            f"{STYLE_PROMPT.get(style, STYLE_PROMPT['corporate'])} of {TRIGGER} {SUBJECT}, "
+            f"{STYLE_PROMPT.get(style, STYLE_PROMPT['corporate'])} of {TRIGGER} {subject}, "
+            f"the same {subject}, same gender presentation, "
             f"wearing a {outfit}, {bg}, head and shoulders, looking at camera, "
             "natural expression, soft studio lighting, photorealistic, "
             "natural skin texture, sharp focus, 85mm portrait lens")
-        img = pipe(prompt, negative_prompt=NEGATIVE + (", woman, female, feminine" if SUBJECT == "man" else ", man, male, masculine" if SUBJECT == "woman" else ""), width=768, height=1024,
+        img = pipe(prompt, negative_prompt=NEGATIVE + negative_for(presentation), width=768, height=1024,
                    num_inference_steps=GEN_STEPS, guidance_scale=6.0,
                    generator=torch.Generator("cuda").manual_seed(1000 + i)).images[0]
         buf = io.BytesIO()
@@ -396,12 +413,15 @@ def main():
         selfie_paths = download_selfies(cfg["selfie_urls"][:12], work)
         print(f"[job] order={order_id} selfies={len(selfie_paths)}", flush=True)
         lora_dir = os.path.join(work, "lora")
-        train_lora(selfie_paths, lora_dir)
+        presentation = cfg.get("presentation")
+        print(f"[identity] order presentation={presentation or 'unspecified (neutral person)'}", flush=True)
+        train_lora(selfie_paths, lora_dir, presentation)
         print(f"[timing] through_train secs={time.time()-started:.0f}", flush=True)
         images = generate(lora_dir, cfg.get("style", "corporate"),
                           cfg.get("background", "studio gray"),
                           cfg.get("outfit", "business suit"),
-                          max(1, min(12, int(cfg.get("pack_size", 8)))))
+                          max(1, min(12, int(cfg.get("pack_size", 8)))),
+                          presentation)
         print(f"[timing] through_generate secs={time.time()-started:.0f}", flush=True)
         ok = callback(cfg, {"order_id": order_id, "status": "ready", "images_b64": images,
                             "provider": "kaggle",

@@ -115,6 +115,7 @@ export default function App() {
   const [style, setStyle] = useState('corporate');
   const [background, setBackground] = useState(BACKGROUNDS[0]);
   const [outfit, setOutfit] = useState(OUTFITS[0]);
+  const [presentation, setPresentation] = useState(''); // required, no default assumption
   const { session, user, supabase } = useAuth();
   const [phase, setPhase] = useState(''); // '' | 'creating' | 'uploading' | 'checkout'
   const busy = phase !== '';
@@ -135,6 +136,7 @@ export default function App() {
         if (STYLES.some((x) => x.id === draft.style)) setStyle(draft.style);
         if (BACKGROUNDS.includes(draft.background)) setBackground(draft.background);
         if (OUTFITS.includes(draft.outfit)) setOutfit(draft.outfit);
+        if (['man','woman','non-binary'].includes(draft.presentation)) setPresentation(draft.presentation);
       }
       draftLoaded.current = true;
     });
@@ -144,11 +146,11 @@ export default function App() {
   useEffect(() => {
     if (!draftLoaded.current || busy) return;
     const t = setTimeout(() => {
-      if (files.length) saveDraft({ files, style, background, outfit });
+      if (files.length) saveDraft({ files, style, background, outfit, presentation });
       else clearDraft();
     }, 300);
     return () => clearTimeout(t);
-  }, [files, style, background, outfit, busy]);
+  }, [files, style, background, outfit, presentation, busy]);
 
   function onPick(e) {
     const picked = [...e.target.files].filter((f) => f.type.startsWith('image/'));
@@ -161,13 +163,14 @@ export default function App() {
     if (busy) return;
     setError('');
     if (files.length < 3) return setError('Please upload at least 3 selfies (3–12 works best).');
-    if (!user) { await saveDraft({ files, style, background, outfit }); window.location.href = '/login?next=/#start'; return; }
+    if (!presentation) return setError('Please select how you present — Man, Woman, or Non-binary — so your headshots look like you.');
+    if (!user) { await saveDraft({ files, style, background, outfit, presentation }); window.location.href = '/login?next=/#start'; return; }
     setPhase('creating');
     try {
       const orderRes = await fetch('/api/orders', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...(await authHeaders(session)) },
-        body: JSON.stringify({ style, background, outfit }),
+        body: JSON.stringify({ style, background, outfit, presentation }),
       });
       const { order, error: orderError } = await orderRes.json();
       if (!orderRes.ok) throw new Error(orderError || 'Could not create order.');
@@ -294,10 +297,18 @@ export default function App() {
                 {OUTFITS.map((o) => <option key={o}>{o}</option>)}
               </select>
             </label>
+            <label>I present as *
+              <select required value={presentation} disabled={busy} onChange={(e) => setPresentation(e.target.value)} aria-label="Presentation">
+                <option value="">Select…</option>
+                <option value="man">Man</option>
+                <option value="woman">Woman</option>
+                <option value="non-binary">Non-binary</option>
+              </select>
+            </label>
           </div>
 
           {draftRestored && files.length > 0 && <p className="notice-note" role="status">✓ Your {files.length} {files.length === 1 ? 'photo is' : 'photos are'} restored — no need to upload again.</p>}
-          {!user && <p className="notice-note">Log in to create your headshots — your creations are saved to your account.{files.length > 0 ? ' Your selected photos are saved on this device and will be here after login — no re-upload.' : ''} <a className="link" href="/login?next=/#start" onClick={() => saveDraft({ files, style, background, outfit })}>Log in</a> · <a className="link" href="/login?mode=signup&next=/#start" onClick={() => saveDraft({ files, style, background, outfit })}>Create account</a></p>}
+          {!user && <p className="notice-note">Log in to create your headshots — your creations are saved to your account.{files.length > 0 ? ' Your selected photos are saved on this device and will be here after login — no re-upload.' : ''} <a className="link" href="/login?next=/#start" onClick={() => saveDraft({ files, style, background, outfit, presentation })}>Log in</a> · <a className="link" href="/login?mode=signup&next=/#start" onClick={() => saveDraft({ files, style, background, outfit, presentation })}>Create account</a></p>}
           {error && <p className="error">{error}</p>}
           <button className="btn btn-primary btn-lg btn-block" disabled={busy} aria-busy={busy} onClick={startCheckout}>
             {busy && <span className="btn-spinner" aria-hidden="true" />}
@@ -388,7 +399,7 @@ function OrderStatus({ orderId, onReset }) {
         {data && (
           <>
             <p className="status-line">{STATUS_COPY[status] || status}</p>
-            <p className="muted">Order for {data.order.email} · {data.order.style} · {data.order.background} · {data.order.outfit}</p>
+            <p className="muted">Order for {data.order.email} · {data.order.style} · {data.order.background} · {data.order.outfit}{data.order.presentation ? ` · ${data.order.presentation}` : ''}</p>
             {['generating', 'paid', 'queued_for_generation'].includes(status) && <><div className="spinner" aria-label="Working" /><div className="green-banner" role="status">✓ <strong>You can close this browser now</strong><span>Generation runs on our servers — results in <a className="link" href="/my">My creations</a> in 15–30 minutes. We'll also email you.</span></div></>}
             {status === 'failed' && <div className="status-actions"><button className="btn btn-primary btn-lg" onClick={async()=>{await fetch(`/api/orders/${orderId}/retry`,{method:'POST'});window.location.reload();}}>Retry generation</button><a className="btn btn-ghost btn-lg" href={`/support?order=${orderId}`}>File a support ticket</a></div>}
             {data.results?.length > 0 && (
@@ -527,7 +538,7 @@ function MyCreationsPage() {
         {orders?.map((o) => (
           <section key={o.id} className="creation-card">
             <p><span className={`badge badge-${o.status}`}>{o.status}</span>{' '}
-              <strong>{o.style}</strong> · {o.background} · {o.outfit}<br />
+              <strong>{o.style}</strong> · {o.background} · {o.outfit}{o.presentation ? ` · ${o.presentation}` : ''}<br />
               <span className="muted">{new Date(o.created_at).toLocaleString()} · {o.email}</span></p>
             {o.results?.length > 0 ? (
               <div className="gallery">
@@ -613,7 +624,7 @@ function AdminPage() {
                     <tr key={o.id}>
                       <td>{fmt(o.created_at)}</td><td>{o.email}</td>
                       <td><span className={`badge badge-${o.status}`}>{o.status}</span></td>
-                      <td>{o.style} / {o.background} / {o.outfit}</td>
+                      <td>{o.style} / {o.background} / {o.outfit}{o.presentation ? ` / ${o.presentation}` : ''}</td>
                       <td>{o.admin ? 'admin $0' : o.paid ? `$${(o.amount_cents/100).toFixed(2)}` : '—'}</td>
                       <td>{o.uploads}</td><td>{o.results}</td><td className="cell-error">{o.error || ''}</td>
                     </tr>
