@@ -813,7 +813,7 @@ function MyCreationsPage() {
             </div>
             <div className="creation-actions">
               <a className="btn btn-primary creation-view" href={href}>
-                {ready ? t('viewHeadshots') : failed ? t('viewDetails') : t('viewStatus')}
+                {t('view')}
               </a>
               <a className="creation-help-link" href={supportHref(o.id, failed ? 'generation_failed' : ready ? 'not_like_me' : pending && (Date.now() - Date.parse(o.created_at)) > 30 * 60000 ? 'taking_too_long' : undefined)}>
                 🛟 {t('getHelp')}
