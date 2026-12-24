@@ -432,3 +432,22 @@ input:disabled { opacity: .65; }
 .ticket-reply-form{display:grid;gap:10px}
 .ticket-reply-form textarea{width:100%;box-sizing:border-box}
 .ticket-actions{display:flex;gap:10px;flex-wrap:wrap}
+
+/* Mobile nav: logo on its own row, buttons in a clean 2-column grid.
+   Long translations (e.g. TR "Oluşturduklarım") must never squeeze or
+   push the language selector off-screen. */
+@media (max-width: 760px) {
+  .nav { flex-direction: column; align-items: stretch; gap: .55rem; padding: .7rem .75rem; flex-wrap: nowrap; }
+  .nav .logo { align-self: flex-start; }
+  .nav-auth { order: 3; width: 100%; display: grid; grid-template-columns: 1fr 1fr; gap: .45rem; }
+  .nav-auth .btn, .nav-auth .lang-select {
+    flex: none; width: 100%; min-width: 0; height: 40px;
+    padding: 0 .5rem; font-size: .88rem; text-align: center;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    justify-content: center;
+  }
+  .nav-auth .lang-select { text-align-last: center; }
+}
+@media (max-width: 360px) {
+  .nav-auth .btn, .nav-auth .lang-select { font-size: .82rem; padding: 0 .35rem; }
+}
