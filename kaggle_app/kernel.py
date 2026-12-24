@@ -7,7 +7,7 @@ config by replacing the ORDER_CONFIG placeholder line below; for manual
 runs set env HPM_ORDER_CONFIG to a JSON string instead.
 
 Config: {order_id, selfie_urls (signed, 2h), style, background, outfit, presentation,
-pack_size, callback_url, webhook_secret}
+generation_mode ('lora' default | 'face_tower'), pack_size, callback_url, webhook_secret}
 
 SECURITY: the injected config (signed selfie URLs + webhook secret) lives
 in this private kernel's source, visible only to the Kaggle account owner.
@@ -292,6 +292,21 @@ def download_selfies(urls, dest_dir):
     return paths
 
 
+def download_selfies_raw(urls, dest_dir):
+    """Original-aspect selfies for face_tower (no square center crop)."""
+    import requests
+    from PIL import Image, ImageOps
+    paths = []
+    for i, url in enumerate(urls):
+        r = requests.get(url, timeout=60)
+        r.raise_for_status()
+        img = ImageOps.exif_transpose(Image.open(io.BytesIO(r.content))).convert("RGB")
+        p = os.path.join(dest_dir, f"raw-{i}.jpg")
+        img.save(p, "JPEG", quality=94)
+        paths.append(p)
+    return paths
+
+
 def train_lora(selfie_paths, out_dir, presentation=None):
     import numpy as np
     import torch
@@ -472,6 +487,111 @@ def callback(cfg, payload):
     return False
 
 
+
+# ---------- Face + Head tower (prototype, no training) ----------
+# Tower 1 (identity): detect face in a selfie, preserve head/face pixels.
+# Tower 2 (generation): SDXL inpainting regenerates ONLY outfit/background
+# (mask = everything except an expanded feathered head ellipse), then the
+# original head ellipse is composited back so face pixels are the user's.
+# Tradeoff vs LoRA: much faster (no training), identity exact, but pose/
+# expression/lighting come from the selfie and blending can show at edges.
+def _detect_face_box(img):
+    """(x,y,w,h) largest face via OpenCV Haar if available, else None."""
+    try:
+        import cv2
+        import numpy as np
+        cascade_path = os.path.join(cv2.data.haarcascades,
+                                    "haarcascade_frontalface_default.xml")
+        cascade = cv2.CascadeClassifier(cascade_path)
+        gray = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2GRAY)
+        faces = cascade.detectMultiScale(gray, scaleFactor=1.1,
+                                         minNeighbors=5, minSize=(60, 60))
+        if len(faces):
+            x, y, w, h = max(faces, key=lambda f: f[2] * f[3])
+            return int(x), int(y), int(w), int(h)
+    except Exception as e:  # noqa: BLE001 - heuristic fallback below
+        print(f"[face_tower] cv2 detect unavailable ({e})", flush=True)
+    return None
+
+def _head_ellipse(img):
+    """Expanded head box (hair/chin/ears) around detected face or heuristic."""
+    W, H = img.size
+    box = _detect_face_box(img)
+    if box:
+        x, y, w, h = box
+        cx, cy = x + w / 2, y + h / 2
+        # expand: hair above, chin/jaw below, ears/hair sides
+        x0, x1 = cx - w * 0.85, cx + w * 0.85
+        y0, y1 = cy - h * 0.95, cy + h * 0.85
+        print(f"[face_tower] face box={box} head=({x0:.0f},{y0:.0f},{x1:.0f},{y1:.0f})", flush=True)
+    else:
+        # Selfie heuristic: head centered upper-middle.
+        x0, x1, y0, y1 = W * 0.22, W * 0.78, H * 0.04, H * 0.52
+        print("[face_tower] no face detected, heuristic head ellipse", flush=True)
+    return (max(0, x0), max(0, y0), min(W, x1), min(H, y1))
+
+def _portrait_canvas(img, width=768, height=1024):
+    """Center-crop/resize selfie to portrait canvas, face-biased upward."""
+    from PIL import Image
+    img = img.convert("RGB")
+    scale = max(width / img.width, height / img.height)
+    img = img.resize((round(img.width * scale), round(img.height * scale)),
+                     Image.LANCZOS)
+    left = (img.width - width) // 2
+    top = max(0, min(img.height - height, round((img.height - height) * 0.25)))
+    return img.crop((left, top, left + width, top + height))
+
+def generate_face_tower(selfie_paths, style, background, outfit, pack_size,
+                        presentation=None):
+    import torch
+    from diffusers import AutoencoderKL, StableDiffusionXLInpaintPipeline
+    from PIL import Image, ImageDraw, ImageFilter
+
+    base_src, vae_src = resolve_weights()
+    vae = AutoencoderKL.from_pretrained(vae_src, torch_dtype=torch.float16)
+    pipe = StableDiffusionXLInpaintPipeline.from_pretrained(
+        base_src, vae=vae, torch_dtype=torch.float16, variant="fp16",
+        use_safetensors=True).to("cuda")
+    try:
+        torch.backends.cuda.enable_mem_efficient_sdp(True)
+        torch.backends.cuda.enable_math_sdp(False)
+    except Exception:
+        pass
+    backgrounds = [background] + [b for b in BG_PROMPT if b != background]
+    subject = subject_for(presentation)
+    images_b64 = []
+    for i in range(pack_size):
+        src = _portrait_canvas(Image.open(selfie_paths[i % len(selfie_paths)]))
+        head = _head_ellipse(src)
+        # Inpaint mask: white = regenerate (outfit/background), black =
+        # preserve head. Feather so SDXL blends neck/shoulders/background.
+        mask = Image.new("L", src.size, 255)
+        ImageDraw.Draw(mask).ellipse(head, fill=0)
+        mask = mask.filter(ImageFilter.GaussianBlur(18))
+        bg = BG_PROMPT[backgrounds[i % len(backgrounds)]]
+        prompt = (
+            f"{STYLE_PROMPT.get(style, STYLE_PROMPT['corporate'])} of the same {subject}, "
+            f"same gender presentation, wearing a {outfit}, {bg}, "
+            "head and shoulders, soft studio lighting, photorealistic, "
+            "natural skin texture, sharp focus, 85mm portrait lens")
+        out = pipe(prompt=prompt,
+                   negative_prompt=NEGATIVE + negative_for(presentation),
+                   image=src, mask_image=mask, width=768, height=1024,
+                   strength=0.92, guidance_scale=7.0,
+                   num_inference_steps=GEN_STEPS,
+                   generator=torch.Generator("cuda").manual_seed(2000 + i)).images[0]
+        # Composite original head back (feathered) = face pixels preserved.
+        alpha = Image.new("L", src.size, 0)
+        ImageDraw.Draw(alpha).ellipse(head, fill=255)
+        alpha = alpha.filter(ImageFilter.GaussianBlur(12))
+        out = Image.composite(src, out.convert("RGB"), alpha)
+        buf = io.BytesIO()
+        out.save(buf, "JPEG", quality=92)
+        images_b64.append(base64.b64encode(buf.getvalue()).decode())
+        print(f"[face_tower] {i + 1}/{pack_size}", flush=True)
+    return images_b64
+
+
 def main():
     cfg = load_config()
     order_id = cfg["order_id"]
@@ -481,18 +601,28 @@ def main():
     try:
         ensure_deps()
         print(f"[timing] deps secs={time.time()-started:.0f}", flush=True)
-        selfie_paths = download_selfies(cfg["selfie_urls"][:12], work)
+        _mode_pre = cfg.get("generation_mode") if cfg.get("generation_mode") in ("lora", "face_tower") else "lora"
+        selfie_paths = (download_selfies_raw(cfg["selfie_urls"][:12], work)
+                        if _mode_pre == "face_tower"
+                        else download_selfies(cfg["selfie_urls"][:12], work))
         print(f"[job] order={order_id} selfies={len(selfie_paths)}", flush=True)
-        lora_dir = os.path.join(work, "lora")
         presentation = cfg.get("presentation")
-        print(f"[identity] order presentation={presentation or 'unspecified (neutral person)'}", flush=True)
-        train_lora(selfie_paths, lora_dir, presentation)
-        print(f"[timing] through_train secs={time.time()-started:.0f}", flush=True)
-        images = generate(lora_dir, cfg.get("style", "corporate"),
-                          cfg.get("background", "studio gray"),
-                          cfg.get("outfit", "business suit"),
-                          max(1, min(12, int(cfg.get("pack_size", 8)))),
-                          presentation)
+        mode = cfg.get("generation_mode") if cfg.get("generation_mode") in ("lora", "face_tower") else "lora"
+        print(f"[identity] order presentation={presentation or 'unspecified (neutral person)'} mode={mode}", flush=True)
+        pack = max(1, min(12, int(cfg.get("pack_size", 8))))
+        if mode == "face_tower":
+            images = generate_face_tower(selfie_paths, cfg.get("style", "corporate"),
+                                         cfg.get("background", "studio gray"),
+                                         cfg.get("outfit", "business suit"),
+                                         pack, presentation)
+        else:
+            lora_dir = os.path.join(work, "lora")
+            train_lora(selfie_paths, lora_dir, presentation)
+            print(f"[timing] through_train secs={time.time()-started:.0f}", flush=True)
+            images = generate(lora_dir, cfg.get("style", "corporate"),
+                              cfg.get("background", "studio gray"),
+                              cfg.get("outfit", "business suit"),
+                              pack, presentation)
         print(f"[timing] through_generate secs={time.time()-started:.0f}", flush=True)
         ok = callback(cfg, {"order_id": order_id, "status": "ready", "images_b64": images,
                             "provider": "kaggle",

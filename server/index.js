@@ -56,7 +56,13 @@ const ALLOWED = {
   background: ['studio gray','soft white','office blur','outdoor city','warm beige'],
   outfit: ['business suit','blazer and shirt','smart casual sweater','black turtleneck','button-down shirt'],
   presentation: ['man','woman','non-binary'],
+  generation_mode: ['lora','face_tower'],
 };
+// Generation mode is user-selected: 'lora' trains a per-customer LoRA
+// (new poses, identity learned, can drift, ~15-25 min); 'face_tower'
+// preserves the face/head from a selfie and generates only outfit +
+// background around it (faster, pose/expression from selfie, prototype).
+export const normalizeGenerationMode = (m) => ALLOWED.generation_mode.includes(m) ? m : 'lora';
 // Presentation is user-selected (required at order creation), never assumed.
 // Legacy orders without it generate as neutral 'person'.
 export const presentationSubject = (p) => p === 'man' ? 'man' : p === 'woman' ? 'woman' : 'person';
@@ -156,6 +162,7 @@ function hydrateOrder(row) {
     background: row.background || meta.background || 'studio gray',
     outfit: row.outfit || meta.outfit || 'business suit',
     presentation: ALLOWED.presentation.includes(row.presentation) ? row.presentation : (ALLOWED.presentation.includes(meta.presentation) ? meta.presentation : null),
+    generation_mode: normalizeGenerationMode(row.generation_mode || meta.generation_mode),
     checkout_kind: meta.checkout_kind || (isAdminMarker(row.stripe_session_id) ? 'admin' : null),
     generation_provider: meta.generation_provider || null,
     modal_job_id: meta.modal_job_id || null,
@@ -169,9 +176,11 @@ function toDbOrder(order) {
   delete payload.modal_job_id;
   delete payload.kaggle_kernel;
   delete payload.presentation; // metadata only; live table has no such column
+  delete payload.generation_mode; // metadata only
   payload.metadata = { ...(order.metadata || {}),
     style: order.style, background: order.background, outfit: order.outfit,
     ...(order.presentation ? { presentation: order.presentation } : {}),
+    generation_mode: normalizeGenerationMode(order.generation_mode),
     ...(order.checkout_kind ? { checkout_kind: order.checkout_kind } : {}),
     ...(order.generation_provider ? { generation_provider: order.generation_provider } : {}),
     ...(order.modal_job_id ? { modal_job_id: order.modal_job_id } : {}),
@@ -269,8 +278,14 @@ async function generateOne(order, selfieBuffers, i, backgrounds) {
   // keeps the model closer to the reference selfies instead of inventing a
   // new, beautified person.
   const subject = presentationSubject(order.presentation);
-  const prompt = `Edit the reference photos into a professional headshot of the exact same ${subject}. This is a photo edit of the exact same ${subject}, not a new person and not a lookalike. Keep the same gender presentation as the reference photos; do not turn them into a ${order.presentation === 'man' ? 'woman' : order.presentation === 'woman' ? 'man' : 'different presentation'}. Avoid: ${presentationNegative(order.presentation)}. Preserve their identity exactly: same face shape, eyes, eyebrows, nose, mouth, ears, jawline, beard shape, beard color and density, hairline, hairstyle, hair color, skin tone, skin texture, age and body build. Keep the same head angle and a natural expression. Do not beautify, do not slim the face or body, do not smooth or airbrush the skin, do not change the age, do not make them look like a model or a different individual. Change ONLY these three things: replace the background with a ${BG_PROMPT[bg] || BG_PROMPT['studio gray']}, replace the outfit with a ${order.outfit}, and use soft, even studio lighting. ${order.style} style, head and shoulders portrait, photorealistic, natural skin texture, sharp focus.`;
-  const form = buildCloudflareForm({ prompt, imageBuffers: smallRefs, seed: 1000 + i, guidance: 2.5 });
+  const faceTower = normalizeGenerationMode(order.generation_mode) === 'face_tower';
+  // Face+Head tower v1 on Cloudflare: no mask API, so face preservation is
+  // prompt-enforced (weaker than Kaggle inpainting+composite). Keep the
+  // head/face from the selfie; generate only clothes + background.
+  const prompt = faceTower
+    ? `Face-preserve edit: keep the exact same ${subject}'s head and face from the first reference photo pixel-faithful — same eyes, eyebrows, nose, mouth, cheeks, jawline, beard, hairline, hairstyle, skin tone, age, expression and head angle. Do not redraw, beautify, slim or change the face or head at all. Keep the same gender presentation; avoid: ${presentationNegative(order.presentation)}. Generate ONLY a new ${order.outfit} on the body below the neck and replace the background with a ${BG_PROMPT[bg] || BG_PROMPT['studio gray']}, soft even studio lighting, ${order.style} style, head and shoulders portrait, photorealistic, natural skin texture, sharp focus.`
+    : `Edit the reference photos into a professional headshot of the exact same ${subject}. This is a photo edit of the exact same ${subject}, not a new person and not a lookalike. Keep the same gender presentation as the reference photos; do not turn them into a ${order.presentation === 'man' ? 'woman' : order.presentation === 'woman' ? 'man' : 'different presentation'}. Avoid: ${presentationNegative(order.presentation)}. Preserve their identity exactly: same face shape, eyes, eyebrows, nose, mouth, ears, jawline, beard shape, beard color and density, hairline, hairstyle, hair color, skin tone, skin texture, age and body build. Keep the same head angle and a natural expression. Do not beautify, do not slim the face or body, do not smooth or airbrush the skin, do not change the age, do not make them look like a model or a different individual. Change ONLY these three things: replace the background with a ${BG_PROMPT[bg] || BG_PROMPT['studio gray']}, replace the outfit with a ${order.outfit}, and use soft, even studio lighting. ${order.style} style, head and shoulders portrait, photorealistic, natural skin texture, sharp focus.`;
+  const form = buildCloudflareForm({ prompt, imageBuffers: faceTower ? smallRefs.slice(0,1) : smallRefs, seed: 1000 + i, guidance: faceTower ? 2.0 : 2.5 });
   const res = await fetch(`https://api.cloudflare.com/client/v4/accounts/${process.env.CLOUDFLARE_ACCOUNT_ID}/ai/run/${CF_MODEL}`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${process.env.CLOUDFLARE_API_TOKEN}` },
@@ -288,7 +303,7 @@ async function triggerCloudflareGeneration(order) {
     return updateOrder(order.id, { status: 'queued_for_generation' });
   }
   if (!supabase) throw new Error('Supabase is required for generation (selfie storage).');
-  await logEvent(order.id, 'generation_started', `${PACK_SIZE} headshots, ${order.style}/${order.background}/${order.outfit}/${order.presentation || 'unspecified'}`);
+  await logEvent(order.id, 'generation_started', `${PACK_SIZE} headshots mode=${normalizeGenerationMode(order.generation_mode)} provider=cloudflare, ${order.style}/${order.background}/${order.outfit}/${order.presentation || 'unspecified'}`);
   await updateOrder(order.id, { status: 'generating', error: null, generation_provider: 'cloudflare' });
   const { data: files } = await supabase.storage.from('selfies').list(order.id);
   const selfiePaths = (files || []).map((f) => `${order.id}/${f.name}`).sort();
@@ -354,6 +369,7 @@ async function triggerModalGeneration(order) {
     body: JSON.stringify({
       order_id: order.id, selfie_urls: selfieUrls,
       style: order.style, background: order.background, outfit: order.outfit, presentation: order.presentation || null,
+      generation_mode: normalizeGenerationMode(order.generation_mode),
       pack_size: PACK_SIZE, callback_url: `${APP_URL}/api/modal/callback`,
     }),
   });
@@ -362,7 +378,7 @@ async function triggerModalGeneration(order) {
     throw new Error(`Modal submit failed ${res.status}: ${JSON.stringify(body).slice(0, 300)}`);
   }
   await logEvent(order.id, 'generation_started',
-    `Modal LoRA job ${body.job_id || '?'} (${selfieUrls.length} selfies, ${order.style}/${order.background}/${order.outfit}/${order.presentation || 'unspecified'})`);
+    `Modal LoRA job ${body.job_id || '?'} mode=${normalizeGenerationMode(order.generation_mode)} (${selfieUrls.length} selfies, ${order.style}/${order.background}/${order.outfit}/${order.presentation || 'unspecified'})`);
   return updateOrder(order.id, { status: 'generating', error: null,
     generation_provider: 'modal', modal_job_id: body.job_id || null });
 }
@@ -401,6 +417,7 @@ async function triggerKaggleGeneration(order) {
   const source = buildKaggleKernelSource(template, {
     order_id: order.id, selfie_urls: selfieUrls,
     style: order.style, background: order.background, outfit: order.outfit, presentation: order.presentation || null,
+    generation_mode: normalizeGenerationMode(order.generation_mode),
     pack_size: PACK_SIZE, callback_url: `${APP_URL}/api/kaggle/callback`,
     webhook_secret: secret,
   });
@@ -439,7 +456,7 @@ async function triggerKaggleGeneration(order) {
     throw new Error(`Kaggle push failed ${res.status}: ${JSON.stringify(body).slice(0, 300)}`);
   }
   await logEvent(order.id, 'generation_started',
-    `Kaggle LoRA kernel ${slug} (${selfieUrls.length} selfies, ${order.style}/${order.background}/${order.outfit}/${order.presentation || 'unspecified'})`);
+    `Kaggle kernel ${slug} mode=${normalizeGenerationMode(order.generation_mode)} (${selfieUrls.length} selfies, ${order.style}/${order.background}/${order.outfit}/${order.presentation || 'unspecified'})`);
   return updateOrder(order.id, { status: 'generating', error: null,
     generation_provider: 'kaggle', kaggle_kernel: slug });
 }
@@ -450,7 +467,11 @@ async function triggerGeneration(order) {
   // Provider preference: Modal (clean paid GPU) > Kaggle (free T4) >
   // Cloudflare (free FLUX edit, identity drift). Submit failures cascade.
   const attempts = [];
-  if (modalReady) attempts.push(['modal', triggerModalGeneration]);
+  const mode = normalizeGenerationMode(order.generation_mode);
+  // Face tower: Kaggle SDXL inpainting+face composite first, Cloudflare
+  // face-preserve edit fallback. Modal pipeline is LoRA-only, skip it.
+  // LoRA: Modal > Kaggle > Cloudflare as before.
+  if (mode !== 'face_tower' && modalReady) attempts.push(['modal', triggerModalGeneration]);
   if (kaggleReady) attempts.push(['kaggle', triggerKaggleGeneration]);
   for (const [name, fn] of attempts) {
     try { return await fn(order); }
@@ -502,7 +523,7 @@ async function handleGenerationCallback(provider, req, res) {
       resultPaths.push(filePath);
     }
     await logEvent(order_id, 'generation_succeeded',
-      `${provider} LoRA: ${resultPaths.length}/${PACK_SIZE} headshots delivered`);
+      `${provider} mode=${normalizeGenerationMode(order.generation_mode)}: ${resultPaths.length}/${PACK_SIZE} headshots delivered`);
     const ready = await updateOrder(order_id, { status: 'ready',
       result_paths: resultPaths, error: null, generation_provider: provider });
     await sendReadyEmail(ready);
@@ -572,6 +593,7 @@ app.get('/api/health', (req, res) => {
     kaggleConfigured: kaggleReady,
     cloudflareConfigured: cloudflareReady,
     packSize: PACK_SIZE,
+    generationModes: ALLOWED.generation_mode,
     demoMode: !supabase || !stripe || !generationReady,
     emailDelivery: Boolean(process.env.RESEND_API_KEY && process.env.EMAIL_FROM),
     authConfigured: Boolean(supabase),
@@ -580,7 +602,8 @@ app.get('/api/health', (req, res) => {
 });
 
 app.post('/api/orders', rateLimit(10, 60_000), requireAuth, async (req, res) => {
-  const { style = 'corporate', background = 'studio gray', outfit = 'business suit', presentation } = req.body || {};
+  const { style = 'corporate', background = 'studio gray', outfit = 'business suit', presentation, generation_mode = 'lora', generationMode } = req.body || {};
+  const mode = generationMode || generation_mode;
   // Logged-in orders are linked to the account and use the account email.
   const email = req.user.email; // account email only; no email field in UI
   if (!email || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
@@ -592,6 +615,9 @@ app.post('/api/orders', rateLimit(10, 60_000), requireAuth, async (req, res) => 
   if (!ALLOWED.presentation.includes(presentation)) {
     return res.status(400).json({ error: 'Please select how you present: man, woman, or non-binary.' });
   }
+  if (!ALLOWED.generation_mode.includes(mode)) {
+    return res.status(400).json({ error: 'Please choose a generation mode: LoRA training or Face + Head tower.' });
+  }
   const order = {
     id: crypto.randomUUID(),
     email,
@@ -600,6 +626,7 @@ app.post('/api/orders', rateLimit(10, 60_000), requireAuth, async (req, res) => 
     background,
     outfit,
     presentation,
+    generation_mode: mode,
     status: 'created',
     amount_cents: PRICE_CENTS,
     created_at: new Date().toISOString(),
@@ -607,7 +634,7 @@ app.post('/api/orders', rateLimit(10, 60_000), requireAuth, async (req, res) => 
   };
   try {
     await saveOrder(order);
-    await logEvent(order.id, 'order_created', `${email} ${style}/${background}/${outfit}/${presentation}${req.user ? ' (logged in)' : ''}`);
+    await logEvent(order.id, 'order_created', `${email} ${style}/${background}/${outfit}/${presentation}/mode=${mode}${req.user ? ' (logged in)' : ''}`);
     res.status(201).json({ order: { ...order, email: maskEmail(order.email) } });
   } catch (err) {
     console.error('[orders] create failed:', err.code || '', err.message, err.details || '', err.hint || '');
@@ -756,7 +783,7 @@ app.get('/api/orders/:id', rateLimit(120, 60_000), async (req, res) => {
       style: order.style,
       background: order.background,
       outfit: order.outfit,
-      presentation: order.presentation || null,
+      presentation: order.presentation || null, generation_mode: normalizeGenerationMode(order.generation_mode),
       status: order.status,
       amount_cents: order.amount_cents,
       created_at: order.created_at,
@@ -791,7 +818,7 @@ app.get('/api/my/orders', rateLimit(60, 60_000), requireAuth, async (req, res) =
         }
       }
       out.push({ id: o.id, email: o.email, status: o.status, style: o.style,
-        background: o.background, outfit: o.outfit, presentation: o.presentation || null, amount_cents: o.amount_cents,
+        background: o.background, outfit: o.outfit, presentation: o.presentation || null, generation_mode: normalizeGenerationMode(o.generation_mode), amount_cents: o.amount_cents,
         uploads: o.upload_paths?.length || 0, results,
         created_at: o.created_at, updated_at: o.updated_at });
     }
@@ -918,7 +945,7 @@ app.get('/api/admin/logs', rateLimit(30, 60_000), requireAdmin, async (req, res)
     res.json({
       orders: orders.map((o) => ({
         id: o.id, email: o.email, user_id: o.user_id || null, status: o.status,
-        style: o.style, background: o.background, outfit: o.outfit, presentation: o.presentation || null,
+        style: o.style, background: o.background, outfit: o.outfit, presentation: o.presentation || null, generation_mode: normalizeGenerationMode(o.generation_mode),
         amount_cents: o.amount_cents,
         admin: o.checkout_kind === 'admin' || isAdminMarker(o.stripe_session_id),
         paid: ['paid','generating','ready','queued_for_generation'].includes(o.status) && Boolean(o.stripe_session_id),

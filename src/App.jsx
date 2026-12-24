@@ -51,6 +51,10 @@ const STYLES = [
   { id: 'linkedin', label: 'LinkedIn', desc: 'Clean profile-photo look', img: STYLE_IMAGES.linkedin, alt: 'AI example of the LinkedIn style: fictional woman in a smart blazer' },
   { id: 'executive', label: 'Executive', desc: 'Premium, confident, formal', img: STYLE_IMAGES.executive, alt: 'AI example of the Executive style: fictional man in a charcoal suit' },
 ];
+const GENERATION_MODES = [
+  { id: 'lora', label: 'LoRA training', badge: 'New poses', desc: 'Trains a mini model on your selfies (~15–25 min). New poses and outfits — identity is learned, so it can drift.' },
+  { id: 'face_tower', label: 'Face + Head tower', badge: 'Face preserved · prototype', desc: 'Keeps your face/head from a selfie and generates only clothes + background. Faster, face stays yours — pose and expression come from your selfie, blending may show.' },
+];
 const BACKGROUNDS = ['studio gray', 'soft white', 'office blur', 'outdoor city', 'warm beige'];
 const OUTFITS = ['business suit', 'blazer and shirt', 'smart casual sweater', 'black turtleneck', 'button-down shirt'];
 
@@ -132,6 +136,7 @@ export default function App() {
   const [background, setBackground] = useState(BACKGROUNDS[0]);
   const [outfit, setOutfit] = useState(OUTFITS[0]);
   const [presentation, setPresentation] = useState(''); // required, no default assumption
+  const [generationMode, setGenerationMode] = useState('lora');
   const { session, user, supabase } = useAuth();
   const [phase, setPhase] = useState(''); // '' | 'creating' | 'uploading' | 'checkout'
   const [uploadPct, setUploadPct] = useState(0);
@@ -154,6 +159,7 @@ export default function App() {
         if (BACKGROUNDS.includes(draft.background)) setBackground(draft.background);
         if (OUTFITS.includes(draft.outfit)) setOutfit(draft.outfit);
         if (['man','woman','non-binary'].includes(draft.presentation)) setPresentation(draft.presentation);
+        if (GENERATION_MODES.some((m) => m.id === draft.generationMode)) setGenerationMode(draft.generationMode);
       }
       draftLoaded.current = true;
     });
@@ -163,11 +169,11 @@ export default function App() {
   useEffect(() => {
     if (!draftLoaded.current || busy) return;
     const t = setTimeout(() => {
-      if (files.length) saveDraft({ files, style, background, outfit, presentation });
+      if (files.length) saveDraft({ files, style, background, outfit, presentation, generationMode });
       else clearDraft();
     }, 300);
     return () => clearTimeout(t);
-  }, [files, style, background, outfit, presentation, busy]);
+  }, [files, style, background, outfit, presentation, generationMode, busy]);
 
   function onPick(e) {
     const picked = [...e.target.files].filter((f) => f.type.startsWith('image/'));
@@ -181,13 +187,13 @@ export default function App() {
     setError('');
     if (files.length < 3) return setError('Please upload at least 3 selfies (3–12 works best).');
     if (!presentation) return setError('Please select how you present — Man, Woman, or Non-binary — so your headshots look like you.');
-    if (!user) { await saveDraft({ files, style, background, outfit, presentation }); window.location.href = '/login?next=/#start'; return; }
+    if (!user) { await saveDraft({ files, style, background, outfit, presentation, generationMode }); window.location.href = '/login?next=/#start'; return; }
     setPhase('creating');
     try {
       const orderRes = await fetch('/api/orders', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...(await authHeaders(session)) },
-        body: JSON.stringify({ style, background, outfit, presentation }),
+        body: JSON.stringify({ style, background, outfit, presentation, generation_mode: generationMode }),
       });
       const { order, error: orderError } = await orderRes.json();
       if (!orderRes.ok) throw new Error(orderError || 'Could not create order.');
@@ -308,6 +314,21 @@ export default function App() {
             </div>
           )}
 
+          <fieldset className="mode-fieldset">
+            <legend>How should we generate?</legend>
+            <div className="mode-cards" role="radiogroup" aria-label="Generation mode">
+              {GENERATION_MODES.map((m) => (
+                <button key={m.id} type="button" role="radio" aria-checked={generationMode === m.id}
+                  className={`mode-card ${generationMode === m.id ? 'selected' : ''}`}
+                  disabled={busy} onClick={() => setGenerationMode(m.id)}>
+                  <span className="mode-badge">{m.badge}</span>
+                  <strong>{m.label}{generationMode === m.id ? ' ✓' : ''}</strong>
+                  <small>{m.desc}</small>
+                </button>
+              ))}
+            </div>
+          </fieldset>
+
           <div className="options-grid">
             <label>Style
               <select value={style} disabled={busy} onChange={(e) => setStyle(e.target.value)}>
@@ -335,7 +356,7 @@ export default function App() {
           </div>
 
           {draftRestored && files.length > 0 && <p className="notice-note" role="status">✓ Your {files.length} {files.length === 1 ? 'photo is' : 'photos are'} restored — no need to upload again.</p>}
-          {!user && <p className="notice-note">Log in to create your headshots — your creations are saved to your account.{files.length > 0 ? ' Your selected photos are saved on this device and will be here after login — no re-upload.' : ''} <a className="link" href="/login?next=/#start" onClick={() => saveDraft({ files, style, background, outfit, presentation })}>Log in</a> · <a className="link" href="/login?mode=signup&next=/#start" onClick={() => saveDraft({ files, style, background, outfit, presentation })}>Create account</a></p>}
+          {!user && <p className="notice-note">Log in to create your headshots — your creations are saved to your account.{files.length > 0 ? ' Your selected photos are saved on this device and will be here after login — no re-upload.' : ''} <a className="link" href="/login?next=/#start" onClick={() => saveDraft({ files, style, background, outfit, presentation, generationMode })}>Log in</a> · <a className="link" href="/login?mode=signup&next=/#start" onClick={() => saveDraft({ files, style, background, outfit, presentation, generationMode })}>Create account</a></p>}
           {error && <p className="error">{error}</p>}
           <button className="btn btn-primary btn-lg btn-block" disabled={busy} aria-busy={busy} onClick={startCheckout}>
             {busy && <span className="btn-spinner" aria-hidden="true" />}
@@ -429,7 +450,7 @@ function OrderStatus({ orderId, onReset }) {
         {data && (
           <>
             <p className="status-line">{STATUS_COPY[status] || status}</p>
-            <p className="muted">Order for {data.order.email} · {data.order.style} · {data.order.background} · {data.order.outfit}{data.order.presentation ? ` · ${data.order.presentation}` : ''}</p>
+            <p className="muted">Order for {data.order.email} · {data.order.style} · {data.order.background} · {data.order.outfit}{data.order.presentation ? ` · ${data.order.presentation}` : ''}{data.order.generation_mode ? ` · ${data.order.generation_mode === 'face_tower' ? 'Face + Head tower' : 'LoRA training'}` : ''}</p>
             {['generating', 'paid', 'queued_for_generation'].includes(status) && <><Loading label="Generating your headshots…" /><div className="green-banner" role="status">✓ <strong>You can close this browser now</strong><span>Generation runs on our servers — results in <a className="link" href="/my">My creations</a> in 15–30 minutes. We'll also email you.</span></div></>}
             {status === 'failed' && <div className="status-actions"><button className="btn btn-primary btn-lg" onClick={async()=>{await fetch(`/api/orders/${orderId}/retry`,{method:'POST'});window.location.reload();}}>Retry generation</button><a className="btn btn-ghost btn-lg" href={`/support?order=${orderId}`}>File a support ticket</a></div>}
             {data.results?.length > 0 && imgsLoaded < data.results.length && (
@@ -690,7 +711,7 @@ function AdminPage() {
                     <tr key={o.id}>
                       <td>{fmt(o.created_at)}</td><td>{o.email}</td>
                       <td><span className={`badge badge-${o.status}`}>{o.status}</span></td>
-                      <td>{o.style} / {o.background} / {o.outfit}{o.presentation ? ` / ${o.presentation}` : ''}</td>
+                      <td>{o.style} / {o.background} / {o.outfit}{o.presentation ? ` / ${o.presentation}` : ''}{o.generation_mode ? ` / ${o.generation_mode}` : ''}</td>
                       <td>{o.admin ? 'admin $0' : o.paid ? `$${(o.amount_cents/100).toFixed(2)}` : '—'}</td>
                       <td>{o.uploads}</td><td>{o.results}</td><td className="cell-error">{o.error || ''}</td>
                     </tr>

@@ -191,6 +191,10 @@ def submit(payload: dict, x_webhook_secret: str | None = None):
     callback_url = payload.get("callback_url")
     if not order_id or len(selfie_urls) < 3 or not callback_url:
         raise HTTPException(status_code=400, detail="order_id, >=3 selfie_urls, callback_url required")
+    # Modal pipeline is LoRA-only; face_tower runs on Kaggle/Cloudflare.
+    # Never silently run LoRA for a face_tower order.
+    if payload.get("generation_mode") not in (None, "lora"):
+        raise HTTPException(status_code=400, detail="face_tower not supported on Modal")
     call = train_and_generate.spawn(
         order_id=order_id,
         selfie_urls=selfie_urls[:12],
@@ -387,7 +391,7 @@ def _callback(callback_url, payload):
     timeout=3600,
     scaledown_window=60,
 )
-def train_and_generate(order_id, selfie_urls, style, background, outfit, pack_size, callback_url, presentation=None):
+def train_and_generate(order_id, selfie_urls, style, background, outfit, pack_size, callback_url, presentation=None, generation_mode="lora"):
     work = tempfile.mkdtemp(prefix=f"hpm-{order_id}-")
     started = time.time()
     try:

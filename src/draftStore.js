@@ -6,10 +6,10 @@ const STORE = 'drafts';
 const KEY = 'create-draft';
 const MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
-export function draftRecord({ files, style, background, outfit, presentation }) {
+export function draftRecord({ files, style, background, outfit, presentation, generationMode }) {
   return {
     savedAt: Date.now(),
-    style, background, outfit, presentation: presentation || '',
+    style, background, outfit, presentation: presentation || '', generationMode: generationMode || 'lora',
     files: files.map((f) => ({ name: f.name, type: f.type, lastModified: f.lastModified, blob: f })),
   };
 }
@@ -62,7 +62,7 @@ export async function loadDraft() {
     if (!isFreshDraft(record)) { if (record) await clearDraft(); return null; }
     const files = filesFromDraft(record);
     if (!files.length && !record.style) return null;
-    return { files, style: record.style, background: record.background, outfit: record.outfit, presentation: record.presentation || '' };
+    return { files, style: record.style, background: record.background, outfit: record.outfit, presentation: record.presentation || '', generationMode: record.generationMode || 'lora' };
   } catch { return null; }
 }
 
