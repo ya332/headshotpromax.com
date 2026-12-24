@@ -1028,6 +1028,25 @@ app.get('/api/my/orders', rateLimit(60, 60_000), requireAuth, async (req, res) =
       orders = [...demoOrders.values()].filter((o) => isAdmin || o.user_id === req.user.id || o.email === req.user.email)
         .sort((a,b)=>String(b.created_at).localeCompare(String(a.created_at)));
     }
+    // Only real orders: hide empty created/checkout test orders (no selfies
+    // uploaded, never paid), dedupe by id, and collapse duplicate
+    // guest/test orders (same email+mode+style+status within 6h, newest kept).
+    // Real paid orders are never collapsed.
+    const seenIds = new Set(); const seenDup = new Map();
+    orders = orders.filter((o) => {
+      if (seenIds.has(o.id)) return false; seenIds.add(o.id);
+      const uploads = o.upload_paths?.length || 0;
+      if (['created', 'checkout_started'].includes(o.status) && uploads === 0 && !o.result_paths?.length) return false;
+      const isTestLike = o.guest || ['admin', 'guest_preview', 'demo'].includes(o.checkout_kind);
+      if (isTestLike && o.status !== 'ready') {
+        const key = [o.email, normalizeGenerationMode(o.generation_mode), o.style, o.background, o.outfit, o.status].join('|');
+        const keptAt = seenDup.get(key);
+        const at = Date.parse(o.created_at) || 0;
+        if (keptAt && Math.abs(keptAt - at) < 6 * 60 * 60 * 1000) return false;
+        seenDup.set(key, at);
+      }
+      return true;
+    });
     const out = [];
     for (const o of orders) {
       let results = [];

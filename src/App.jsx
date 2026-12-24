@@ -36,7 +36,7 @@ function Loading({ label = 'Loading…', progress = null, compact = false }) {
   return (
     <div className={`app-loading ${compact ? 'app-loading-compact' : ''}`} role="status" aria-busy="true" aria-live="polite">
       <div className="spinner" aria-hidden="true" />
-      <p className="app-loading-text">{label}{pct != null ? ` ${pct}%` : ''}</p>
+      {label ? <p className="app-loading-text">{label}{pct != null ? ` ${pct}%` : ''}</p> : null}
       <div className="loading-bar" role="progressbar" aria-label={label}
         aria-valuemin={pct != null ? 0 : undefined} aria-valuemax={pct != null ? 100 : undefined} aria-valuenow={pct ?? undefined}>
         <span className={pct != null ? 'loading-fill' : ''} style={pct != null ? { width: `${pct}%` } : undefined} />
@@ -445,17 +445,6 @@ export default function App() {
   );
 }
 
-const STATUS_COPY = {
-  created: 'Order created — waiting for your photos.',
-  uploaded: 'Photos received — waiting for checkout.',
-  checkout_started: 'Checkout started — complete payment to begin.',
-  paid: 'Payment confirmed — your headshots are next in line. You can close this tab now — results will appear in My creations and we\'ll email you when they\'re ready.',
-  queued_for_generation: 'Payment confirmed — your order is queued. You can close this tab now — it takes 15–30 minutes, and results will appear in My creations / by email.',
-  generating: 'Generating your headshots on our servers… this usually takes 15–30 minutes. ✅ You can close this tab now — results will appear in My creations and we\'ll email you when they\'re ready.',
-  ready: 'Your headshots are ready!',
-  failed: 'Something went wrong during generation — file a support ticket below and we will make it right.',
-};
-
 function OrderIdChip({ id }) {
   const { t } = useI18n();
   const [copied, setCopied] = useState(false);
@@ -560,43 +549,43 @@ function OrderStatus({ orderId, onReset }) {
     if (wasLocked.current === true && locked === false) invalidateLockedImages(orderId);
     wasLocked.current = locked;
   }, [data?.order?.locked, orderId]);
+  const pending = ['created', 'checkout_started', 'paid', 'queued_for_generation', 'generating'].includes(status);
+  const title = status === 'ready' ? t('readyTitle')
+    : status === 'failed' ? t('failed')
+    : status === 'generating' ? t('generatingBadge')
+    : ['paid', 'queued_for_generation'].includes(status) ? t('queued')
+    : pending ? t('pending') : t('onWayTitle');
   return (
     <div className="status-page">
       <SiteNav user={user} supabase={supabase} />
       <main className="status-card">
-        <h1>{status === 'ready' ? t('readyTitle') : t('onWayTitle')}</h1>
-        <div className="status-actions">
-          <a className="btn btn-primary btn-lg" href="/">{t('backHome')}</a>
-          <a className="btn btn-ghost btn-lg" href="/my">{t('my')}</a>
-          <GetHelpButton orderId={orderId} topic={status === 'failed' ? 'generation_failed' : status === 'ready' ? 'not_like_me' : undefined} />
-        </div>
+        <h1>{title}</h1>
         {error && <p className="error">{error}</p>}
         {!data && !error && <Loading label={t('loadingOrder')} />}
         {data && (
           <>
-            <p className="status-line">{{ready:t('statusReady'),failed:t('statusFailed'),generating:t('statusGenerating')}[status] || STATUS_COPY[status] || status}</p>
-            <p className="muted">Order for {data.order.email} · {data.order.style} · {data.order.background} · {data.order.outfit}{data.order.presentation ? ` · ${data.order.presentation}` : ''}{data.order.generation_mode ? ` · ${data.order.generation_mode === 'face_tower' ? 'Face + Head tower' : 'LoRA training'}` : ''}</p>
-            <p><OrderIdChip id={data.order.id || orderId} /></p>
-            {['generating', 'paid', 'queued_for_generation'].includes(status) && <><Loading label={t('generating')} /><div className="green-banner" role="status"><strong>{t('closeBrowser')}</strong><span>{t('closeBrowserNote')}</span></div></>}
+            <p><span className="badge badge-mode">{data.order.generation_mode === 'face_tower' ? t('faceTower') : t('lora')}</span>{' '}
+              <OrderIdChip id={data.order.id || orderId} /></p>
+            {pending && <>
+              <Loading label="" />
+              <p className="muted">{t('closeBrowser')} · 15–30 min</p>
+            </>}
             {status === 'failed' && <>
-              <p className="notice-note" role="status">{t('failedPolicy')}</p>
               {refundMsg && <p className="notice-note" role="status">{refundMsg}</p>}
               <div className="status-actions">
-                <a className="btn btn-primary btn-lg" href={supportHref(orderId, 'generation_failed')}>{t('createTicket')}</a>
                 <button className="btn btn-ghost btn-lg" onClick={async () => {
                   const r = await fetch(`/api/orders/${orderId}/refund-request`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
                   const j = await r.json().catch(() => ({}));
                   setRefundMsg(r.ok ? t('refundRequested') : (j.error || t('fileTicket')));
                 }}>{t('requestRefund')}</button>
                 <a className="btn btn-ghost btn-lg" href="/#start">{t('newOrder')}</a>
-                {!data.order.selfies_deleted && <button className="btn btn-ghost btn-lg" onClick={async()=>{await fetch(`/api/orders/${orderId}/retry`,{method:'POST'});window.location.reload();}}>{t('retry')}</button>}
               </div>
             </>}
             {data.results?.length > 0 && imgsLoaded < data.results.length && (
-              <Loading compact label={t('loadingHeadshots')} progress={(imgsLoaded / data.results.length) * 100} />
+              <Loading compact label="" progress={(imgsLoaded / data.results.length) * 100} />
             )}
             {data.order.locked && data.results?.length > 0 && (
-              <div className="green-banner" role="status"><strong>{t('freePreview')}</strong><span>{t('unlockNote')}</span>
+              <div className="status-actions">
                 <button className="btn btn-primary btn-lg" onClick={async () => {
                   const token = new URLSearchParams(window.location.search).get('token') || '';
                   await invalidateLockedImages(orderId);
@@ -604,7 +593,6 @@ function OrderStatus({ orderId, onReset }) {
                   const j = await r.json().catch(() => ({}));
                   if (j.url) window.location.href = j.url; else setError(j.error || 'Could not start checkout.');
                 }}>{t('unlockBtn')}</button>
-                <GetHelpButton orderId={orderId} topic="unlock_payment" />
               </div>
             )}
             {data.results?.length > 0 && (
@@ -618,7 +606,6 @@ function OrderStatus({ orderId, onReset }) {
             <div className="status-actions">
               <a className="btn btn-primary btn-lg" href="/">{t('backHome')}</a>
               <GetHelpButton orderId={orderId} topic={status === 'failed' ? 'generation_failed' : status === 'ready' ? 'not_like_me' : undefined} />
-              <button className="btn btn-ghost btn-lg" onClick={onReset}>{t('createMore')}</button>
             </div>
           </>
         )}
@@ -779,7 +766,6 @@ function MyCreationsPage() {
         </div>
         <p className="muted">{t('myNote')}</p>
         {adminView && <p className="notice-note">{t('adminAllOrders')}</p>}
-        {hasPending && <Loading compact label={t('autoRefreshing')} />}
         {authLoading && <Loading compact label={t('loading')} />}
         {!authLoading && authError && !user && <p className="notice-note">{t('loginUnavailable')}</p>}
         {!authLoading && !authError && !user && (
@@ -834,7 +820,7 @@ function MyCreationsPage() {
                 {ready && o.results?.length ? ` · ${t('photosCount',{n:o.results.length})}` : ''}
                 {adminView && o.email ? ` · ${o.email}` : ''}
               </p>
-              {pending && <Loading compact label={label} />}
+              {pending && <Loading compact label="" />}
               <p className="muted creation-note">
                 {ready ? t('readyNote') : failed ? t('failedNote') : t('generatingNote')}
               </p>
