@@ -243,7 +243,10 @@ def train_lora(selfie_paths, out_dir):
     unet.add_adapter(LoraConfig(r=LORA_RANK, lora_alpha=LORA_RANK,
                                 init_lora_weights="gaussian",
                                 target_modules=["to_k", "to_q", "to_v", "to_out.0"]))
-    unet.enable_gradient_checkpointing()
+    try:
+        unet.enable_gradient_checkpointing()
+    except Exception as e:  # noqa: BLE001 - optional memory optimization
+        print(f"[train] gradient_checkpointing skipped ({e})", flush=True)
     params = [p for p in unet.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(params, lr=1e-4, betas=(0.9, 0.999), weight_decay=1e-2)
     scheduler = DDPMScheduler.from_pretrained(base_src, subfolder="scheduler")
@@ -271,6 +274,22 @@ def train_lora(selfie_paths, out_dir):
     print("[train] done", flush=True)
 
 
+def _optional(label, fn, *args, **kwargs):
+    """Run an optional diffusers optimization; never crash the job on it.
+
+    Kaggle's preinstalled diffusers drifts ahead of pinned docs: e.g.
+    pipe.enable_vae_tiling() was removed (moved to pipe.vae.enable_tiling())
+    and killed a finished training at generation stage 2026-12-24.
+    """
+    try:
+        fn(*args, **kwargs)
+        print(f"[generate] {label}: ok", flush=True)
+        return True
+    except Exception as e:  # noqa: BLE001
+        print(f"[generate] {label}: skipped ({e})", flush=True)
+        return False
+
+
 def generate(lora_dir, style, background, outfit, pack_size):
     import torch
     from diffusers import AutoencoderKL, StableDiffusionXLPipeline
@@ -280,9 +299,31 @@ def generate(lora_dir, style, background, outfit, pack_size):
     pipe = StableDiffusionXLPipeline.from_pretrained(
         base_src, vae=vae, torch_dtype=torch.float16, variant="fp16",
         use_safetensors=True).to("cuda")
-    pipe.enable_vae_tiling()
-    pipe.load_lora_weights(lora_dir)
-    pipe.set_adapters(["default_0"], adapter_weights=[0.9])
+    # VAE tiling/slicing: location moved across diffusers versions
+    # (pipe.enable_vae_tiling -> pipe.vae.enable_tiling). Optional
+    # memory optimization only; 768x1024 fits T4 without it.
+    if hasattr(pipe, "enable_vae_tiling"):
+        _optional("vae_tiling(pipe)", pipe.enable_vae_tiling)
+    elif hasattr(getattr(pipe, "vae", None), "enable_tiling"):
+        _optional("vae_tiling(vae)", pipe.vae.enable_tiling)
+    if hasattr(pipe, "enable_vae_slicing"):
+        _optional("vae_slicing(pipe)", pipe.enable_vae_slicing)
+    elif hasattr(getattr(pipe, "vae", None), "enable_slicing"):
+        _optional("vae_slicing(vae)", pipe.vae.enable_slicing)
+    # Attention slicing / xformers: optional, version-dependent.
+    if hasattr(pipe, "enable_attention_slicing"):
+        _optional("attention_slicing", pipe.enable_attention_slicing)
+    # LoRA load is REQUIRED (identity); adapter naming drifts, so name
+    # it explicitly and guard the weight-setting call.
+    try:
+        pipe.load_lora_weights(lora_dir, adapter_name="hpm")
+        adapter = "hpm"
+    except TypeError:
+        pipe.load_lora_weights(lora_dir)
+        adapter = "default_0"
+    if hasattr(pipe, "set_adapters"):
+        _optional("set_adapters", pipe.set_adapters, [adapter],
+                  adapter_weights=[0.9])
     backgrounds = [background] + [b for b in BG_PROMPT if b != background]
     images_b64 = []
     for i in range(pack_size):

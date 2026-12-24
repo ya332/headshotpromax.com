@@ -227,9 +227,26 @@ def _generate(lora_dir, style, background, outfit, pack_size):
         BASE_MODEL, vae=vae, torch_dtype=torch.float16, variant="fp16",
         use_safetensors=True,
     ).to("cuda")
-    pipe.enable_vae_tiling()  # keep decode activations inside 16 GB
-    pipe.load_lora_weights(lora_dir)
-    pipe.set_adapters(["default_0"], adapter_weights=[0.9])
+    # VAE tiling moved pipe.enable_vae_tiling -> pipe.vae.enable_tiling
+    # in newer diffusers; optional optimization, never crash on it.
+    for _fn in (getattr(pipe, "enable_vae_tiling", None),
+                getattr(getattr(pipe, "vae", None), "enable_tiling", None)):
+        if _fn:
+            try:
+                _fn()
+            except Exception:
+                pass
+            break
+    try:
+        pipe.load_lora_weights(lora_dir, adapter_name="hpm")
+        _adapter = "hpm"
+    except TypeError:
+        pipe.load_lora_weights(lora_dir)
+        _adapter = "default_0"
+    try:
+        pipe.set_adapters([_adapter], adapter_weights=[0.9])
+    except Exception:
+        pass
     backgrounds = [background] + [b for b in BG_PROMPT if b != background]
     images_b64 = []
     for i in range(pack_size):
