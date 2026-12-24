@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { getSupabase } from './supabaseClient.js';
 import { STYLE_IMAGES } from './styleImages.js';
+import { saveDraft, loadDraft, clearDraft } from './draftStore.js';
 
 function useAuth() {
   const [session, setSession] = useState(null);
@@ -118,10 +119,36 @@ export default function App() {
   const [phase, setPhase] = useState(''); // '' | 'creating' | 'uploading' | 'checkout'
   const busy = phase !== '';
   const [error, setError] = useState('');
+  const [draftRestored, setDraftRestored] = useState(false);
+  const draftLoaded = useRef(false);
   const fileInput = useRef(null);
 
   const previews = useMemo(() => files.map((f) => URL.createObjectURL(f)), [files]);
   useEffect(() => () => previews.forEach((u) => URL.revokeObjectURL(u)), [previews]);
+
+  // Restore selfies/look saved before login — no re-upload needed.
+  useEffect(() => {
+    if (window.location.pathname !== '/') { draftLoaded.current = true; return; }
+    loadDraft().then((draft) => {
+      if (draft) {
+        if (draft.files.length) { setFiles(draft.files); setDraftRestored(true); }
+        if (STYLES.some((x) => x.id === draft.style)) setStyle(draft.style);
+        if (BACKGROUNDS.includes(draft.background)) setBackground(draft.background);
+        if (OUTFITS.includes(draft.outfit)) setOutfit(draft.outfit);
+      }
+      draftLoaded.current = true;
+    });
+  }, []);
+
+  // Keep the draft current as they pick photos/look.
+  useEffect(() => {
+    if (!draftLoaded.current || busy) return;
+    const t = setTimeout(() => {
+      if (files.length) saveDraft({ files, style, background, outfit });
+      else clearDraft();
+    }, 300);
+    return () => clearTimeout(t);
+  }, [files, style, background, outfit, busy]);
 
   function onPick(e) {
     const picked = [...e.target.files].filter((f) => f.type.startsWith('image/'));
@@ -134,7 +161,7 @@ export default function App() {
     if (busy) return;
     setError('');
     if (files.length < 3) return setError('Please upload at least 3 selfies (3–12 works best).');
-    if (!user) { window.location.href = '/login?next=/#start'; return; }
+    if (!user) { await saveDraft({ files, style, background, outfit }); window.location.href = '/login?next=/#start'; return; }
     setPhase('creating');
     try {
       const orderRes = await fetch('/api/orders', {
@@ -150,6 +177,7 @@ export default function App() {
       files.forEach((f) => form.append('selfies', f));
       const upRes = await fetch(`/api/orders/${order.id}/uploads`, { method: 'POST', body: form });
       if (!upRes.ok) throw new Error((await upRes.json()).error || 'Upload failed.');
+      await clearDraft(); setDraftRestored(false);
 
       setPhase('checkout');
       const coRes = await fetch(`/api/orders/${order.id}/checkout`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(await authHeaders(session)) }, body: '{}' });
@@ -268,7 +296,8 @@ export default function App() {
             </label>
           </div>
 
-          {!user && <p className="notice-note">Log in to create your headshots — your creations are saved to your account. <a className="link" href="/login?next=/#start">Log in</a> · <a className="link" href="/login?mode=signup">Create account</a></p>}
+          {draftRestored && files.length > 0 && <p className="notice-note" role="status">✓ Your {files.length} {files.length === 1 ? 'photo is' : 'photos are'} restored — no need to upload again.</p>}
+          {!user && <p className="notice-note">Log in to create your headshots — your creations are saved to your account.{files.length > 0 ? ' Your selected photos are saved on this device and will be here after login — no re-upload.' : ''} <a className="link" href="/login?next=/#start" onClick={() => saveDraft({ files, style, background, outfit })}>Log in</a> · <a className="link" href="/login?mode=signup&next=/#start" onClick={() => saveDraft({ files, style, background, outfit })}>Create account</a></p>}
           {error && <p className="error">{error}</p>}
           <button className="btn btn-primary btn-lg btn-block" disabled={busy} aria-busy={busy} onClick={startCheckout}>
             {busy && <span className="btn-spinner" aria-hidden="true" />}
@@ -419,7 +448,7 @@ function AuthPage() {
         const { data, error } = await supabase.auth.signUp({ email, password });
         if (error) throw error;
         if (!data.session) setNotice('Account created. Check your email to confirm your address, then log in.');
-        else window.location.href = '/';
+        else window.location.href = params.get('next') || '/';
       } else {
         const { error } = await supabase.auth.signInWithPassword({ email, password });
         if (error) throw error;
@@ -434,6 +463,7 @@ function AuthPage() {
       <SiteNav user={user} supabase={supabase} />
       <main className="status-card auth-card">
         <h1>{mode === 'signup' ? 'Create your account' : 'Welcome back'}</h1>
+        {(params.get('next') || '').includes('#start') && <p className="notice-note">Your selected photos are saved on this device — after login you'll return to them, no re-upload.</p>}
         {authLoading && <p>Loading…</p>}
         {!authLoading && authError && !user && <p className="notice-note">Login unavailable, try again.</p>}
         {user && <p className="status-line">Logged in as {user.email}</p>}
@@ -449,8 +479,8 @@ function AuthPage() {
         {user && <div className="status-actions"><a className="btn btn-primary btn-lg" href="/my">My creations</a><a className="btn btn-ghost btn-lg" href="/">← Back to home</a></div>}
         <p className="muted">
           {mode === 'signup'
-            ? <>Already have an account? <a className="link" href="/login">Log in</a></>
-            : <>New here? <a className="link" href="/login?mode=signup">Create an account</a></>}
+            ? <>Already have an account? <a className="link" href={`/login${params.get('next') ? `?next=${encodeURIComponent(params.get('next'))}` : ''}`}>Log in</a></>
+            : <>New here? <a className="link" href={`/login?mode=signup${params.get('next') ? `&next=${encodeURIComponent(params.get('next'))}` : ''}`}>Create an account</a></>}
         </p>
       </main>
     </div>
