@@ -764,8 +764,7 @@ function MyCreationsPage() {
           <a className="btn btn-ghost" href="/">{t('backHome')}</a>
           <a className="btn btn-primary" href="/#start">{t('createNew')}</a>
         </div>
-        <p className="muted">{t('myNote')}</p>
-        {adminView && <p className="notice-note">{t('adminAllOrders')}</p>}
+        {adminView && <p className="admin-view-note">{t('adminAllOrders')}</p>}
         {authLoading && <Loading compact label={t('loading')} />}
         {!authLoading && authError && !user && <p className="notice-note">{t('loginUnavailable')}</p>}
         {!authLoading && !authError && !user && (
@@ -806,28 +805,22 @@ function MyCreationsPage() {
                   : <span className="creation-thumb-placeholder" aria-hidden="true">{failed ? '!' : '◌'}</span>}
             </a>
             <div className="creation-main">
-              <div className="creation-head">
-                <h2>{o.style} {t('headshotsSuffix')}</h2>
+              <h2>{o.style} {t('headshotsSuffix')}</h2>
+              <div className="creation-badges">
                 <span className={`badge badge-${ready ? 'ready' : failed ? 'failed' : 'generating'}`}>{label}</span>
                 <span className="badge badge-mode">{modeLabel}</span>
               </div>
-              <p className="creation-meta">
+              <p className="creation-date">
                 {new Date(o.created_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })}
-                {' · '}{o.background} · {o.outfit}
-                {ready && o.results?.length ? ` · ${t('photosCount',{n:o.results.length})}` : ''}
-                {adminView && o.email ? ` · ${o.email}` : ''}
               </p>
-              {pending && <Loading compact label="" />}
-              <p className="muted creation-note">
-                {ready ? t('readyNote') : failed ? t('failedNote') : t('generatingNote')}
-              </p>
-              <p className="creation-order-id"><OrderIdChip id={o.id} /></p>
             </div>
             <div className="creation-actions">
-              <a className="btn btn-primary btn-lg" href={href}>
+              <a className="btn btn-primary creation-view" href={href}>
                 {ready ? t('viewHeadshots') : failed ? t('viewDetails') : t('viewStatus')}
               </a>
-              <GetHelpButton orderId={o.id} topic={failed ? 'generation_failed' : ready ? 'not_like_me' : undefined} />
+              <a className="creation-help-link" href={supportHref(o.id, failed ? 'generation_failed' : ready ? 'not_like_me' : undefined)}>
+                🛟 {t('getHelp')}
+              </a>
             </div>
           </article>
           );
