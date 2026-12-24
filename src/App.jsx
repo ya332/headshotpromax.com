@@ -558,6 +558,9 @@ function OrderStatus({ orderId, onReset }) {
     <div className="status-page">
       <SiteNav user={user} supabase={supabase} />
       <main className="status-card">
+        <div className="order-back">
+          <a className="btn btn-primary btn-lg" href="/my">{t('backToMyCreations')}</a>
+        </div>
         {status === 'ready' ? <div className="green-banner" role="status">✓ {title}</div> : <h1>{title}</h1>}
         {error && <p className="error">{error}</p>}
         {!data && !error && <Loading label={t('loadingOrder')} />}
