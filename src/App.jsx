@@ -407,7 +407,7 @@ export default function App() {
       <footer className="footer">
         <Logo />
         <p>© {new Date().getFullYear()} HeadshotProMax.com — {t('footerTag')}</p>
-        <p><a href="/">{t('home')}</a> · <a href="/#start">{t('createHeadshots')}</a> · <a href="/my">{t('my')}</a> · <a href="/support">{t('support')}</a> · <a href="/privacy">{t('privacy')}</a> · <a href="/terms">{t('terms')}</a> · <a href="/admin">{t('admin')}</a></p>
+        <p><a href="/">{t('home')}</a> · <a href="/#start">{t('createHeadshots')}</a> · <a href="/my">{t('my')}</a> · <a href="/support">{t('support')}</a> · <a href="/privacy">{t('privacy')}</a> · <a href="/terms">{t('terms')}</a> · <a href="/admin">{t('admin')}</a> · <a href="/guides/linkedin-headshot/">Guides</a></p>
         <p className="muted">{t('footerNote')}</p>
       </footer>
     </div>

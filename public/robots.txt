@@ -1,2 +1,7 @@
 User-agent: *
 Allow: /
+Disallow: /admin
+Disallow: /my
+Disallow: /login
+Disallow: /api/
+Sitemap: https://headshotpromax.onrender.com/sitemap.xml
