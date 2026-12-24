@@ -130,6 +130,14 @@ h2 { text-align: center; font-size: clamp(1.9rem, 4vw, 2.75rem); font-weight: 80
 }
 .style-card:hover { transform: translateY(-3px); }
 .style-card .tile { width: 100%; border-radius: 14px; }
+.style-photo { position: relative; display: block; border-radius: 14px; overflow: hidden; aspect-ratio: 4 / 5; background: var(--card-2, #111827); }
+.style-photo img { width: 100%; height: 100%; object-fit: cover; object-position: center top; display: block; }
+.style-badge, .style-selected {
+  position: absolute; top: .6rem; padding: .22rem .55rem; border-radius: 999px;
+  font-size: .72rem; font-weight: 700; letter-spacing: .02em; backdrop-filter: blur(6px);
+}
+.style-badge { left: .6rem; background: rgba(2, 6, 23, .62); color: #e2e8f0; }
+.style-selected { right: .6rem; background: var(--blue); color: #fff; }
 .style-card small { color: var(--muted); }
 .style-card.selected { border-color: var(--blue); box-shadow: 0 16px 40px -12px rgba(37,99,235,.45); background: #fff; }
 

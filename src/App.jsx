@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { getSupabase } from './supabaseClient.js';
+import { STYLE_IMAGES } from './styleImages.js';
 
 function useAuth() {
   const [session, setSession] = useState(null);
@@ -26,11 +27,12 @@ async function authHeaders(session) {
   return session?.access_token ? { Authorization: `Bearer ${session.access_token}` } : {};
 }
 
+// Example portraits are AI-generated fictional people — not real customers.
 const STYLES = [
-  { id: 'corporate', label: 'Corporate', desc: 'Classic, boardroom-ready' },
-  { id: 'creative', label: 'Creative', desc: 'Relaxed, modern, expressive' },
-  { id: 'linkedin', label: 'LinkedIn', desc: 'Clean profile-photo look' },
-  { id: 'executive', label: 'Executive', desc: 'Premium, confident, formal' },
+  { id: 'corporate', label: 'Corporate', desc: 'Classic, boardroom-ready', img: STYLE_IMAGES.corporate, alt: 'AI example of the Corporate style: fictional woman in a navy suit' },
+  { id: 'creative', label: 'Creative', desc: 'Relaxed, modern, expressive', img: STYLE_IMAGES.creative, alt: 'AI example of the Creative style: fictional man in a black turtleneck' },
+  { id: 'linkedin', label: 'LinkedIn', desc: 'Clean profile-photo look', img: STYLE_IMAGES.linkedin, alt: 'AI example of the LinkedIn style: fictional woman in a smart blazer' },
+  { id: 'executive', label: 'Executive', desc: 'Premium, confident, formal', img: STYLE_IMAGES.executive, alt: 'AI example of the Executive style: fictional man in a charcoal suit' },
 ];
 const BACKGROUNDS = ['studio gray', 'soft white', 'office blur', 'outdoor city', 'warm beige'];
 const OUTFITS = ['business suit', 'blazer and shirt', 'smart casual sweater', 'black turtleneck', 'button-down shirt'];
@@ -205,11 +207,16 @@ export default function App() {
       </section>
 
       <section id="styles" className="section section-alt">
-        <h2>Styles for every role</h2>
+        <h2>Styles for everyone</h2>
+        <p className="muted">Tap a style to select it. Portraits below are AI examples of fictional people — your headshots are generated from your own selfies.</p>
         <div className="style-cards">
-          {STYLES.map((s, i) => (
-            <button key={s.id} className={`style-card ${style === s.id ? 'selected' : ''}`} onClick={() => setStyle(s.id)}>
-              <PortraitTile i={i * 3} />
+          {STYLES.map((s) => (
+            <button key={s.id} type="button" aria-pressed={style === s.id} className={`style-card ${style === s.id ? 'selected' : ''}`} onClick={() => setStyle(s.id)}>
+              <span className="style-photo">
+                <img src={s.img} alt={s.alt} width="480" height="600" loading="lazy" />
+                <span className="style-badge">AI example</span>
+                {style === s.id && <span className="style-selected">Selected ✓</span>}
+              </span>
               <strong>{s.label}</strong>
               <small>{s.desc}</small>
             </button>
