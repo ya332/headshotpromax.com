@@ -790,7 +790,9 @@ function MyCreationsPage() {
           const href = `/?order=${o.id}`;
           return (
           <article key={o.id} className="creation-card creation-row">
-            <a className="creation-thumb" href={href} aria-label={`Open ${o.style} creation`}>
+            {/* Whole card is clickable via the View link's stretched overlay
+                (see .creation-view::after); thumb is not a separate link. */}
+            <div className="creation-thumb" aria-hidden="true">
               {o.results?.[0]
                 ? <CachedImg cacheKey={resultCacheKey(o.id, 0, o.results[0].locked)} src={o.results[0].url}
                     headers={session?.access_token ? { Authorization: `Bearer ${session.access_token}` } : {}}
@@ -798,7 +800,7 @@ function MyCreationsPage() {
                 : pending
                   ? <span className="creation-thumb-placeholder" aria-hidden="true"><span className="spinner creation-spinner" /></span>
                   : <span className="creation-thumb-placeholder" aria-hidden="true">{failed ? '!' : '◌'}</span>}
-            </a>
+            </div>
             <div className="creation-main">
               <h2>{o.style} {t('headshotsSuffix')}</h2>
               <div className="creation-badges">
@@ -1042,8 +1044,9 @@ function SupportPage() {
       <SiteNav user={user} supabase={supabase} current="support" />
       <main className="status-card auth-card support-card">
         <div className="status-actions support-back">
-          {creationHref && <a className="btn btn-primary" href={creationHref}>{t('backToCreation')}</a>}
-          <a className="btn btn-ghost" href="/my">{t('backToMyCreations')}</a>
+          {creationHref
+            ? <a className="btn btn-primary" href={creationHref}>{t('backToCreation')}</a>
+            : <a className="btn btn-ghost" href="/my">{t('backToMyCreations')}</a>}
         </div>
         <h1>{t('contactSupport')}</h1>
         <p className="muted">{t('supportNote')}</p>
