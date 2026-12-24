@@ -217,10 +217,12 @@ export default function App() {
     if (!user && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(guestEmail.trim())) return setError(t('errEmail'));
     setPhase('creating');
     try {
+      let idemKey = sessionStorage.getItem('hpm-idem-key');
+      if (!idemKey) { idemKey = crypto.randomUUID(); sessionStorage.setItem('hpm-idem-key', idemKey); }
       const orderRes = await fetch(user ? '/api/orders' : '/api/guest/orders', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...(await authHeaders(session)) },
-        body: JSON.stringify({ ...(user ? {} : { email: guestEmail.trim() }), style, background, outfit, presentation, generation_mode: generationMode, legal_accepted: true, legal_version: '2026-12-24' }),
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': idemKey, ...(await authHeaders(session)) },
+        body: JSON.stringify({ ...(user ? {} : { email: guestEmail.trim() }), style, background, outfit, presentation, generation_mode: generationMode, legal_accepted: true, legal_version: '2026-12-24', client_request_id: idemKey }),
       });
       const { order, token: guestToken, error: orderError } = await orderRes.json();
       if (!orderRes.ok) throw new Error(orderError || 'Could not create order.');
@@ -246,6 +248,7 @@ export default function App() {
       const coRes = await fetch(`/api/orders/${order.id}/checkout`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(await authHeaders(session)) }, body: JSON.stringify(guestToken ? { token: guestToken } : {}) });
       const { url, error: coError } = await coRes.json();
       if (!coRes.ok || !url) throw new Error(coError || 'Could not start checkout.');
+      sessionStorage.removeItem('hpm-idem-key');
       window.location.href = url;
     } catch (err) {
       setError(err.message);
@@ -550,11 +553,8 @@ function OrderStatus({ orderId, onReset }) {
     wasLocked.current = locked;
   }, [data?.order?.locked, orderId]);
   const pending = ['created', 'checkout_started', 'paid', 'queued_for_generation', 'generating'].includes(status);
-  const title = status === 'ready' ? t('readyTitle')
-    : status === 'failed' ? t('failed')
-    : status === 'generating' ? t('generatingBadge')
-    : ['paid', 'queued_for_generation'].includes(status) ? t('queued')
-    : pending ? t('pending') : t('onWayTitle');
+  const title = status === 'ready' ? t('completed')
+    : status === 'failed' ? t('failed') : t('generatingBadge');
   return (
     <div className="status-page">
       <SiteNav user={user} supabase={supabase} />
@@ -791,10 +791,7 @@ function MyCreationsPage() {
           const ready = o.status === 'ready' || o.results?.length > 0;
           const failed = o.status === 'failed';
           const pending = PENDING.includes(o.status) && !ready;
-          const label = ready ? t('ready') : failed ? t('failed')
-            : o.status === 'generating' ? t('generatingBadge')
-            : ['paid', 'queued_for_generation'].includes(o.status) ? t('queued')
-            : pending ? t('pending') : o.status;
+          const label = ready ? t('completed') : failed ? t('failed') : t('generatingBadge');
           const modeLabel = o.generation_mode === 'face_tower' ? t('faceTower') : t('lora');
           const href = `/?order=${o.id}`;
           return (
@@ -811,7 +808,7 @@ function MyCreationsPage() {
             <div className="creation-main">
               <div className="creation-head">
                 <h2>{o.style} {t('headshotsSuffix')}</h2>
-                <span className={`badge badge-${o.status}`}>{label}</span>
+                <span className={`badge badge-${ready ? 'ready' : failed ? 'failed' : 'generating'}`}>{label}</span>
                 <span className="badge badge-mode">{modeLabel}</span>
               </div>
               <p className="creation-meta">

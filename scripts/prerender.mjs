@@ -18,5 +18,8 @@ const html=`<main data-prerender="landing"><header><a href="/">HeadshotProMax</a
 <h3>How long does it take?</h3><p>Usually about 15 to 30 minutes.</p></section>
 <section><h2>Headshot guides</h2><ul>${guides.map(g=>`<li><a href="/guides/${g[0]}/">${g[1]}</a></li>`).join("")}</ul></section>
 <footer><a href="/privacy">Privacy</a> <a href="/terms">Terms</a> <a href="/support">Support</a></footer></main>`;
-let out=fs.readFileSync(file,"utf8"); out=out.replace("<!--PRERENDER-->",html); fs.writeFileSync(file,out);
+let out=fs.readFileSync(file,"utf8"); out=out.replace("<!--PRERENDER-->",html);
+const css=(out.match(/href="(\/assets\/[^"]+\.css)"/)||[])[1];
+if(css&&!out.includes('rel="preload" as="style"')) out=out.replace("</head>",`<link rel="preload" as="style" href="${css}"/></head>`);
+fs.writeFileSync(file,out);
 console.log("prerendered landing",html.length);

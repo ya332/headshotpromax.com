@@ -194,8 +194,36 @@ function hydrateOrder(row) {
     refund_status: meta.refund_status || null,
     refund_requested_at: meta.refund_requested_at || null,
     guest: Boolean(meta.guest), unlocked: Boolean(meta.unlocked), unlock_kind: meta.unlock_kind || null,
+    client_request_id: meta.client_request_id || null,
     status: meta.app_status || row.status };
 }
+// User-facing state machine: only Generating / Completed / Failed.
+// Internal states (created/uploaded/checkout/paid/queued) map to Generating.
+export const displayStatus = (o) => o?.status === 'failed' ? 'failed'
+  : (o?.status === 'ready' || o?.result_paths?.length) ? 'completed' : 'generating';
+const GENERATION_TIMEOUT_MS = (Number(process.env.GENERATION_TIMEOUT_MIN) || 90) * 60_000;
+async function failIfStale(order) {
+  if (!order || !['paid', 'queued_for_generation', 'generating'].includes(order.status)) return order;
+  const since = Date.parse(order.updated_at || order.created_at) || 0;
+  if (!since || Date.now() - since < GENERATION_TIMEOUT_MS) return order;
+  await logEvent(order.id, 'generation_timeout', `No result within ${GENERATION_TIMEOUT_MS / 60000} min; marked failed by watchdog`).catch(() => {});
+  const failed = await updateOrder(order.id, { status: 'failed',
+    error: 'Generation timed out. Your selfies were deleted for privacy — please create a new order and re-upload, or contact support for a refund.' });
+  await deleteSelfies(order.id).catch(() => {});
+  return failed || order;
+}
+async function watchdogSweep() {
+  try {
+    let rows = [];
+    if (supabase) {
+      const { data } = await supabase.from('orders').select('*').order('created_at', { ascending: false }).limit(100);
+      rows = (data || []).map(hydrateOrder);
+    } else rows = [...demoOrders.values()];
+    for (const o of rows) await failIfStale(o);
+  } catch (e) { console.error('[watchdog]', e.message); }
+}
+setInterval(watchdogSweep, 5 * 60_000).unref?.();
+
 function toDbOrder(order) {
   const payload = { ...order };
   delete payload.checkout_kind;
@@ -204,7 +232,7 @@ function toDbOrder(order) {
   delete payload.kaggle_kernel;
   delete payload.presentation; // metadata only; live table has no such column
   delete payload.generation_mode; // metadata only
-  delete payload.legal_accepted_at; delete payload.legal_version; delete payload.selfies_deleted_at; delete payload.refund_status; delete payload.refund_requested_at; delete payload.guest; delete payload.unlocked; delete payload.unlock_kind;
+  delete payload.legal_accepted_at; delete payload.legal_version; delete payload.selfies_deleted_at; delete payload.refund_status; delete payload.refund_requested_at; delete payload.guest; delete payload.unlocked; delete payload.unlock_kind; delete payload.client_request_id; delete payload.retry;
   payload.metadata = { ...(order.metadata || {}),
     style: order.style, background: order.background, outfit: order.outfit,
     ...(order.presentation ? { presentation: order.presentation } : {}),
@@ -220,6 +248,7 @@ function toDbOrder(order) {
     ...(order.refund_requested_at ? { refund_requested_at: order.refund_requested_at } : {}),
     ...(order.guest ? { guest: true } : {}), ...(order.unlocked ? { unlocked: true } : {}),
     ...(order.unlock_kind ? { unlock_kind: order.unlock_kind } : {}),
+    ...(order.client_request_id ? { client_request_id: order.client_request_id } : {}),
     app_status: order.status };
   // Normalize any legacy bare marker to a per-order unique value.
   if (['admin', 'demo', 'promo'].includes(payload.stripe_session_id)) {
@@ -270,7 +299,21 @@ async function getOrder(id) {
 async function updateOrder(id, patch) {
   const order = await getOrder(id);
   if (!order) return null;
-  return saveOrder({ ...order, ...patch, updated_at: new Date().toISOString() });
+  // State machine: created -> generating -> completed/failed. Terminal
+  // states never regress (callback/webhook retries); generating never goes
+  // back to created/uploaded/checkout. Explicit retry:true bypasses.
+  if (patch.status && patch.status !== order.status && !patch.retry) {
+    const terminal = ['ready', 'failed'].includes(order.status);
+    const backwards = order.status === 'generating' && ['created', 'uploaded', 'checkout_started'].includes(patch.status);
+    if (terminal || backwards) {
+      console.error('[state] blocked', order.id, order.status, '->', patch.status);
+      const { status, ...rest } = patch;
+      if (!Object.keys(rest).length) return order;
+      return saveOrder({ ...order, ...rest, updated_at: new Date().toISOString() });
+    }
+  }
+  const { retry, ...clean } = patch;
+  return saveOrder({ ...order, ...clean, updated_at: new Date().toISOString() });
 }
 
 // Privacy promise, enforced in code: uploaded selfies are deleted from
@@ -527,8 +570,15 @@ async function triggerKaggleGeneration(order) {
 }
 
 
+const generationInFlight = new Set();
 async function triggerGeneration(order) {
-  if (['generating','ready'].includes(order.status) && order.result_paths?.length) return order;
+  if (order.status === 'ready' && order.result_paths?.length) return order;
+  if (generationInFlight.has(order.id)) return order; // duplicate checkout/webhook
+  generationInFlight.add(order.id);
+  try { return await triggerGenerationInner(order); }
+  finally { generationInFlight.delete(order.id); }
+}
+async function triggerGenerationInner(order) {
   // Provider preference: Modal (clean paid GPU) > Kaggle (free T4) >
   // Cloudflare (free FLUX edit, identity drift). Submit failures cascade.
   const attempts = [];
@@ -540,7 +590,13 @@ async function triggerGeneration(order) {
   if (kaggleReady) attempts.push(['kaggle', triggerKaggleGeneration]);
   for (const [name, fn] of attempts) {
     try { return await fn(order); }
-    catch (e) {
+    catch (firstErr) {
+      // Retry the same provider once before cascading to the next.
+      try {
+        await logEvent(order.id, `${name}_submit_retry`, `${firstErr.message} — retrying once`);
+        await new Promise((r) => setTimeout(r, 2000));
+        return await fn(order);
+      } catch (e) {
       console.error(`[${name}] submit failed, falling back:`, e.message);
       await logEvent(order.id, `${name}_submit_failed`, `${e.message} — falling back`);
       if (!cloudflareReady && name === attempts[attempts.length - 1][0]) {
@@ -548,6 +604,7 @@ async function triggerGeneration(order) {
           error: `Generation could not start. Your selfies were deleted for privacy — please create a new order and re-upload, or contact support for a refund. ${e.message}`.slice(0, 500) });
         await deleteSelfies(order.id);
         return getOrder(order.id) || failed;
+      }
       }
     }
   }
@@ -697,6 +754,25 @@ app.get('/api/health', (req, res) => {
   });
 });
 
+const idempotencyKeys = new Map(); // key -> {orderId, at}
+async function findIdempotentOrder(req, email) {
+  const key = String(req.headers['idempotency-key'] || req.body?.client_request_id || '').slice(0, 80);
+  if (!key) return { key: '', existing: null };
+  const hit = idempotencyKeys.get(key);
+  if (hit && Date.now() - hit.at < 24 * 60 * 60 * 1000) {
+    const existing = await getOrder(hit.orderId);
+    if (existing) return { key, existing };
+  }
+  if (supabase && email) {
+    const { data } = await supabase.from('orders').select('*').eq('email', email)
+      .order('created_at', { ascending: false }).limit(20);
+    const existing = (data || []).map(hydrateOrder).find((o) => o.client_request_id === key);
+    if (existing) { idempotencyKeys.set(key, { orderId: existing.id, at: Date.now() }); return { key, existing }; }
+  }
+  return { key, existing: null };
+}
+function rememberIdempotent(key, orderId) { if (key) idempotencyKeys.set(key, { orderId, at: Date.now() }); }
+
 app.post('/api/orders', rateLimit(10, 60_000), requireAuth, async (req, res) => {
   const { style = 'corporate', background = 'studio gray', outfit = 'business suit', presentation, generation_mode = 'lora', generationMode, legal_accepted, legal_version } = req.body || {};
   const mode = generationMode || generation_mode;
@@ -717,9 +793,12 @@ app.post('/api/orders', rateLimit(10, 60_000), requireAuth, async (req, res) => 
   if (!ALLOWED.generation_mode.includes(mode)) {
     return res.status(400).json({ error: 'Please choose a generation mode: LoRA training or Face + Head tower.' });
   }
+  const { key: idemKey, existing: idemExisting } = await findIdempotentOrder(req, email);
+  if (idemExisting) return res.status(200).json({ order: { ...idemExisting, email: maskEmail(idemExisting.email) }, idempotent: true });
   const order = {
     id: crypto.randomUUID(),
     email,
+    client_request_id: idemKey || null,
     user_id: req.user?.id || null,
     style,
     background,
@@ -734,7 +813,7 @@ app.post('/api/orders', rateLimit(10, 60_000), requireAuth, async (req, res) => 
     updated_at: new Date().toISOString(),
   };
   try {
-    await saveOrder(order);
+    await saveOrder(order); rememberIdempotent(idemKey, order.id);
     await logEvent(order.id, 'order_created', `${email} ${style}/${background}/${outfit}/${presentation}/mode=${mode}${req.user ? ' (logged in)' : ''}`);
     res.status(201).json({ order: { ...order, email: maskEmail(order.email) } });
   } catch (err) {
@@ -763,18 +842,21 @@ app.post('/api/guest/orders', rateLimit(5, 60_000), async (req, res) => {
   if (!ALLOWED.presentation.includes(presentation)) return res.status(400).json({ error: 'Please select how you present: man, woman, or non-binary.' });
   if (legal_accepted !== true) return res.status(400).json({ error: 'Please agree to the Terms of Service and Privacy Policy before generating.' });
   if (!ALLOWED.generation_mode.includes(mode)) return res.status(400).json({ error: 'Please choose a generation mode: LoRA training or Face + Head tower.' });
+  const { key: idemKey, existing: idemExisting } = await findIdempotentOrder(req, email);
+  if (idemExisting) { const token = guestToken(idemExisting.id);
+    return res.status(200).json({ order: { ...idemExisting, email: maskEmail(idemExisting.email) }, token, accessUrl: `${APP_URL}/?order=${idemExisting.id}&token=${token}`, idempotent: true }); }
   if (!guestAbuseCheck(req, email)) return res.status(429).json({ error: 'Free preview limit reached for today. Please log in or try again tomorrow.' });
   if (supabase) {
     const since = new Date(Date.now() - 24*60*60*1000).toISOString();
     const { count } = await supabase.from('orders').select('id', { count: 'exact', head: true }).eq('email', email).gte('created_at', since);
     if ((count || 0) >= 3) return res.status(429).json({ error: 'Free preview limit reached for this email today.' });
   }
-  const order = { id: crypto.randomUUID(), email, user_id: null, guest: true, unlocked: false,
+  const order = { id: crypto.randomUUID(), email, client_request_id: idemKey || null, user_id: null, guest: true, unlocked: false,
     style, background, outfit, presentation, generation_mode: mode,
     legal_accepted_at: new Date().toISOString(), legal_version: String(legal_version || LEGAL_VERSION).slice(0,32),
     status: 'created', amount_cents: PRICE_CENTS, created_at: new Date().toISOString(), updated_at: new Date().toISOString() };
   try {
-    await saveOrder(order);
+    await saveOrder(order); rememberIdempotent(idemKey, order.id);
     await logEvent(order.id, 'guest_order_created', `${maskEmail(email)} ${style}/${background}/${outfit}/${presentation}/mode=${mode}`);
     const token = guestToken(order.id);
     const accessUrl = `${APP_URL}/?order=${order.id}&token=${token}`;
@@ -828,14 +910,17 @@ app.post('/api/orders/:id/uploads', rateLimit(10, 60_000), upload.array('selfies
   }
 });
 
-app.post('/api/orders/:id/checkout', rateLimit(5, 60_000), optionalAuth, async (req, res) => {
+app.post('/api/orders/:id/checkout', rateLimit(20, 60_000), optionalAuth, async (req, res) => {
   const order = await getOrder(req.params.id);
   if (!order) return res.status(404).json({ error: 'Order not found.' });
+  // Idempotent checkout: retry/refresh after payment returns the same order
+  // page instead of erroring or creating a duplicate generation.
+  if (['paid', 'queued_for_generation', 'generating', 'ready'].includes(order.status)) {
+    const token = order.guest ? guestToken(order.id) : '';
+    return res.json({ url: `${APP_URL}/?order=${order.id}${token ? `&token=${token}` : ''}`, idempotent: true });
+  }
   if (!order.upload_paths || order.upload_paths.length < 6) {
     return res.status(400).json({ error: 'Upload at least 6 selfies before checkout.' });
-  }
-  if (['paid', 'generating', 'ready'].includes(order.status)) {
-    return res.status(409).json({ error: 'This order has already been paid.' });
   }
   if (order.guest && !order.unlocked) {
     // Guest free preview: generate now, first result free, rest blurred.
@@ -969,13 +1054,14 @@ app.post('/api/orders/:id/retry', rateLimit(3, 60_000), async (req, res) => {
   if (order.status !== 'failed' || !order.stripe_session_id) return res.status(409).json({ error: 'Only a failed paid order can be retried.' });
   if (!order.upload_paths?.length) return res.status(409).json({ error: 'Your selfies were deleted after generation for privacy, so this order cannot be retried. Please create a new order and re-upload, or contact support for a refund.' });
   await logEvent(order.id, 'retry_requested', 'Customer retried failed generation');
-  try { const o = await triggerGeneration({ ...order, status: 'paid', result_paths: [] }); res.json({ status: o.status }); }
+  try { await updateOrder(order.id, { status: 'paid', result_paths: [], retry: true }); const o = await triggerGeneration(await getOrder(order.id)); res.json({ status: o.status }); }
   catch(e){ console.error('[retry]',e); res.status(500).json({ error: 'Retry failed. Please contact support.' }); }
 });
 
 app.get('/api/orders/:id', rateLimit(120, 60_000), async (req, res) => {
   let order = await getOrder(req.params.id);
   if (!order) return res.status(404).json({ error: 'Order not found.' });
+  order = await failIfStale(order).catch(() => order);
   try {
     // Orders queued before a provider was configured start once one is.
     if (order.status === 'queued_for_generation' && generationReady && order.stripe_session_id && !polling.has(order.id)) {
@@ -999,7 +1085,7 @@ app.get('/api/orders/:id', rateLimit(120, 60_000), async (req, res) => {
       outfit: order.outfit,
       presentation: order.presentation || null, generation_mode: normalizeGenerationMode(order.generation_mode),
       selfies_deleted: Boolean(order.selfies_deleted_at), guest: Boolean(order.guest), unlocked: Boolean(order.unlocked), locked: isLockedGuest(order),
-      status: order.status,
+      status: order.status, display_status: displayStatus(order),
       amount_cents: order.amount_cents,
       created_at: order.created_at,
     },
@@ -1036,7 +1122,7 @@ app.get('/api/my/orders', rateLimit(60, 60_000), requireAuth, async (req, res) =
     orders = orders.filter((o) => {
       if (seenIds.has(o.id)) return false; seenIds.add(o.id);
       const uploads = o.upload_paths?.length || 0;
-      if (['created', 'checkout_started'].includes(o.status) && uploads === 0 && !o.result_paths?.length) return false;
+      if (['created', 'checkout_started', 'uploaded'].includes(o.status) && !o.result_paths?.length) return false;
       const isTestLike = o.guest || ['admin', 'guest_preview', 'demo'].includes(o.checkout_kind);
       if (isTestLike && o.status !== 'ready') {
         const key = [o.email, normalizeGenerationMode(o.generation_mode), o.style, o.background, o.outfit, o.status].join('|');
@@ -1047,6 +1133,7 @@ app.get('/api/my/orders', rateLimit(60, 60_000), requireAuth, async (req, res) =
       }
       return true;
     });
+    orders = await Promise.all(orders.map((o) => failIfStale(o).catch(() => o)));
     const out = [];
     for (const o of orders) {
       let results = [];
@@ -1055,7 +1142,7 @@ app.get('/api/my/orders', rateLimit(60, 60_000), requireAuth, async (req, res) =
           locked: isLockedGuest(o) && i > 0,
           url: resultImageUrl(o, i, o.guest ? guestToken(o.id) : '') }));
       }
-      out.push({ id: o.id, email: o.email, status: o.status, style: o.style,
+      out.push({ id: o.id, email: o.email, status: o.status, display_status: displayStatus(o), style: o.style,
         background: o.background, outfit: o.outfit, presentation: o.presentation || null, generation_mode: normalizeGenerationMode(o.generation_mode), amount_cents: o.amount_cents,
         uploads: o.upload_paths?.length || 0, selfies_deleted: Boolean(o.selfies_deleted_at), guest: Boolean(o.guest), unlocked: Boolean(o.unlocked), locked: isLockedGuest(o), results,
         created_at: o.created_at, updated_at: o.updated_at });
