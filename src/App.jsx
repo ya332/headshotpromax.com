@@ -65,13 +65,42 @@ function PortraitTile({ i }) {
 
 function Logo() {
   return (
-    <span className="logo">
+    <a className="logo" href="/" aria-label="HeadshotProMax — go to home page">
       <svg viewBox="0 0 100 100" width="30" height="30" aria-hidden="true">
         <circle cx="50" cy="38" r="22" fill="#0ea5e9" />
         <path d="M12 92c6-24 20-34 38-34s32 10 38 34z" fill="#1e1b4b" />
       </svg>
       HeadshotPro<span className="logo-max">Max</span>
-    </span>
+    </a>
+  );
+}
+
+// One consistent nav on every page: landing (Home/logo) is always reachable,
+// and logged-in users can always reach My creations (and back).
+function SiteNav({ user, supabase, landing = false, current = '' }) {
+  const path = window.location.pathname;
+  return (
+    <header className="nav">
+      <Logo />
+      {landing && (
+        <nav className="nav-links" aria-label="On this page">
+          <a href="#how">How it works</a>
+          <a href="#styles">Styles</a>
+          <a href="#pricing">Pricing</a>
+          <a href="#faq">FAQ</a>
+        </nav>
+      )}
+      <nav className="nav-auth" aria-label="Main">
+        <a className={`btn ${path === '/' && !landing ? 'btn-primary' : 'btn-ghost'}`} href="/" aria-current={landing ? 'page' : undefined}>Home</a>
+        {user
+          ? <a className={`btn ${current === 'my' ? 'btn-primary' : 'btn-ghost'}`} href="/my" aria-current={current === 'my' ? 'page' : undefined}>My creations</a>
+          : <a className="btn btn-ghost" href="/login">Log in</a>}
+        <a className="btn btn-primary" href="/#start">Create</a>
+        {user && supabase && (
+          <button className="btn btn-ghost nav-logout" onClick={async () => { await supabase.auth.signOut(); window.location.href = '/'; }}>Log out</button>
+        )}
+      </nav>
+    </header>
   );
 }
 
@@ -135,28 +164,11 @@ export default function App() {
   if (window.location.pathname === '/admin') return <AdminPage />;
   if (window.location.pathname === '/my') return <MyCreationsPage />;
   if (orderId) return <OrderStatus orderId={orderId} onReset={() => { setOrderId(null); window.history.replaceState({}, '', '/'); }} />;
+  if (window.location.pathname !== '/') return <NotFoundPage />;
 
   return (
     <div>
-      <header className="nav">
-        <Logo />
-        <nav className="nav-links">
-          <a href="#how">How it works</a>
-          <a href="#styles">Styles</a>
-          <a href="#pricing">Pricing</a>
-          <a href="#faq">FAQ</a>
-        </nav>
-        <div className="nav-auth">
-          {user ? <>
-            <a className="btn btn-ghost" href="/my">My creations</a>
-            <span className="nav-email">{user.email}</span>
-            <button className="btn btn-ghost" onClick={async () => { await supabase.auth.signOut(); window.location.reload(); }}>Log out</button>
-          </> : <>
-            <a className="btn btn-ghost" href="/login">Log in</a>
-            <a className="btn btn-primary" href="#start">Start now →</a>
-          </>}
-        </div>
-      </header>
+      <SiteNav user={user} supabase={supabase} landing />
 
 
       <section className="hero">
@@ -283,7 +295,7 @@ export default function App() {
       <footer className="footer">
         <Logo />
         <p>© {new Date().getFullYear()} HeadshotProMax.com — Professional headshots, minus the studio.</p>
-        <p><a href="/privacy">Privacy</a> · <a href="/terms">Terms</a> · <a href="/admin">Admin</a></p>
+        <p><a href="/">Home</a> · <a href="/#start">Create headshots</a> · <a href="/my">My creations</a> · <a href="/privacy">Privacy</a> · <a href="/terms">Terms</a> · <a href="/admin">Admin</a></p>
         <p className="muted">AI-generated images may not be a perfect likeness. Keep your order link private — it is your access key to your gallery.</p>
       </footer>
     </div>
@@ -302,6 +314,7 @@ const STATUS_COPY = {
 };
 
 function OrderStatus({ orderId, onReset }) {
+  const { user, supabase } = useAuth();
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
 
@@ -325,12 +338,7 @@ function OrderStatus({ orderId, onReset }) {
   const status = data?.order?.status;
   return (
     <div className="status-page">
-      <header className="nav"><Logo />
-        <div className="nav-auth">
-          <a className="btn btn-ghost" href="/my">My creations</a>
-          <a className="btn btn-primary" href="/">← Back to home</a>
-        </div>
-      </header>
+      <SiteNav user={user} supabase={supabase} />
       <main className="status-card">
         <h1>{status === 'ready' ? '🎉 Your headshots are ready' : 'Your headshots are on the way'}</h1>
         <div className="status-actions">
@@ -368,8 +376,9 @@ function OrderStatus({ orderId, onReset }) {
 
 function LegalPage({ kind }) {
   const privacy = kind === 'privacy';
+  const { user, supabase } = useAuth();
   return (
-    <div className="status-page"><header className="nav"><Logo /><a className="btn btn-ghost" href="/">Home</a></header>
+    <div className="status-page"><SiteNav user={user} supabase={supabase} />
     <main className="status-card">
       <h1>{privacy ? 'Privacy Policy' : 'Terms of Service'}</h1>
       {privacy ? <>
@@ -386,6 +395,7 @@ function LegalPage({ kind }) {
 function AuthPage() {
   const params = new URLSearchParams(window.location.search);
   const [mode, setMode] = useState(params.get('mode') === 'signup' ? 'signup' : 'login');
+  const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -412,7 +422,7 @@ function AuthPage() {
 
   return (
     <div className="status-page">
-      <header className="nav"><Logo /><a className="btn btn-ghost" href="/">Home</a></header>
+      <SiteNav user={user} supabase={supabase} />
       <main className="status-card auth-card">
         <h1>{mode === 'signup' ? 'Create your account' : 'Welcome back'}</h1>
         {authLoading && <p>Loading…</p>}
@@ -422,13 +432,12 @@ function AuthPage() {
           <form className="auth-form" onSubmit={submit}>
             <label>Email<input type="email" required autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} /></label>
             <label>Password<input type="password" required minLength={6} autoComplete={mode === 'signup' ? 'new-password' : 'current-password'} value={password} onChange={(e) => setPassword(e.target.value)} /></label>
-            {!user && <p className="notice-note">Log in to create your headshots — your creations are saved to your account. <a className="link" href="/login?next=/#start">Log in</a> · <a className="link" href="/login?mode=signup">Create account</a></p>}
           {error && <p className="error">{error}</p>}
             {notice && <p className="notice-note">{notice}</p>}
             <button className="btn btn-primary btn-lg btn-block" disabled={busy}>{busy ? 'Working…' : mode === 'signup' ? 'Sign up' : 'Log in'}</button>
           </form>
         )}
-        {user && <button className="btn btn-ghost" onClick={async () => { await supabase.auth.signOut(); window.location.reload(); }}>Log out</button>}
+        {user && <div className="status-actions"><a className="btn btn-primary btn-lg" href="/my">My creations</a><a className="btn btn-ghost btn-lg" href="/">← Back to home</a></div>}
         <p className="muted">
           {mode === 'signup'
             ? <>Already have an account? <a className="link" href="/login">Log in</a></>
@@ -441,7 +450,7 @@ function AuthPage() {
 
 
 function MyCreationsPage() {
-  const { session, user, authLoading, authError } = useAuth();
+  const { session, user, authLoading, authError, supabase } = useAuth();
   const [orders, setOrders] = useState(null);
   const [error, setError] = useState('');
   useEffect(() => {
@@ -457,15 +466,13 @@ function MyCreationsPage() {
   }, [session?.access_token]);
   return (
     <div className="status-page">
-      <header className="nav"><Logo />
-        <div className="nav-auth">
-          {user && <span className="nav-email">{user.email}</span>}
-          <a className="btn btn-ghost" href="/">Home</a>
-          <a className="btn btn-primary" href="/#start">New headshots</a>
-        </div>
-      </header>
+      <SiteNav user={user} supabase={supabase} current="my" />
       <main className="admin-card">
         <h1>My creations</h1>
+        <div className="status-actions" style={{ justifyContent: 'flex-start' }}>
+          <a className="btn btn-ghost" href="/">← Back to home</a>
+          <a className="btn btn-primary" href="/#start">Create new headshots</a>
+        </div>
         <p className="muted">Orders keep generating on our servers even if you close your browser — check back here in 15–30 minutes, or wait for our email.</p>
         {authLoading && <p>Loading…</p>}
         {!authLoading && authError && !user && <p className="notice-note">Login unavailable, try again.</p>}
@@ -502,7 +509,7 @@ function MyCreationsPage() {
 }
 
 function AdminPage() {
-  const { session, user, authLoading, authError } = useAuth();
+  const { session, user, authLoading, authError, supabase } = useAuth();
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
@@ -523,12 +530,7 @@ function AdminPage() {
   const fmt = (t) => t ? new Date(t).toLocaleString() : '—';
   return (
     <div className="status-page">
-      <header className="nav"><Logo />
-        <div className="nav-auth">
-          {user && <span className="nav-email">{user.email}</span>}
-          <a className="btn btn-ghost" href="/">Home</a>
-        </div>
-      </header>
+      <SiteNav user={user} supabase={supabase} />
       <main className="admin-card">
         <h1>Admin — creation logs</h1>
         {authLoading && <p>Loading…</p>}
@@ -575,6 +577,25 @@ function AdminPage() {
             </>}
           </>
         )}
+      </main>
+    </div>
+  );
+}
+
+function NotFoundPage() {
+  const { user, supabase } = useAuth();
+  return (
+    <div className="status-page">
+      <SiteNav user={user} supabase={supabase} />
+      <main className="status-card">
+        <h1>Page not found</h1>
+        <p className="status-line">That link doesn't exist — but your headshots might.</p>
+        <div className="status-actions">
+          <a className="btn btn-primary btn-lg" href="/">← Back to home</a>
+          {user
+            ? <a className="btn btn-ghost btn-lg" href="/my">My creations</a>
+            : <a className="btn btn-ghost btn-lg" href="/login">Log in</a>}
+        </div>
       </main>
     </div>
   );

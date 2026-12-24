@@ -221,13 +221,15 @@ details p { color: var(--muted); line-height: 1.6; }
 .nav-auth { display: flex; align-items: center; gap: .6rem; flex: none; }
 .nav .btn { height: 44px; padding: 0 1.15rem; font-size: .95rem; flex: none; }
 .logo { white-space: nowrap; flex: none; }
-@media (max-width: 560px) {
-  .nav { gap: .5rem; padding: .7rem .75rem; }
+@media (max-width: 640px) {
+  .nav { gap: .5rem; padding: .7rem .75rem; flex-wrap: wrap; }
   .logo { font-size: 1.02rem; gap: .35rem; }
   .logo svg { width: 24px; height: 24px; }
-  .nav-auth { gap: .45rem; }
-  .nav .btn { height: 40px; padding: 0 .85rem; font-size: .88rem; }
+  .nav-auth { gap: .45rem; order: 3; width: 100%; }
+  .nav-auth .btn { flex: 1; }
+  .nav .btn { height: 40px; padding: 0 .6rem; font-size: .88rem; }
 }
+a.logo:hover { opacity: .85; }
 .nav-email { font-weight: 600; color: var(--muted); font-size: .92rem; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @media (max-width: 640px) { .nav-email { display: none; } }
 .link { color: var(--blue-dark); font-weight: 700; }
