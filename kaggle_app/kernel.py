@@ -42,7 +42,9 @@ VAE_MODEL = "madebyollin/sdxl-vae-fp16-fix"
 # so discover by structure, never hardcode. HF ids remain the fallback.
 KAGGLE_INPUT_ROOT = os.environ.get("HPM_KAGGLE_INPUT_ROOT", "/kaggle/input")
 TRIGGER = "sks"
-TRAIN_STEPS = 900
+TRAIN_STEPS = 550  # batch 2 => 1100 samples seen (was 900x1)
+TRAIN_BATCH = 2
+GEN_STEPS = 25  # was 30; SDXL quality plateau, -17% gen time
 LORA_RANK = 16
 RESOLUTION = 768
 
@@ -248,19 +250,24 @@ def train_lora(selfie_paths, out_dir):
     except Exception as e:  # noqa: BLE001 - optional memory optimization
         print(f"[train] gradient_checkpointing skipped ({e})", flush=True)
     params = [p for p in unet.parameters() if p.requires_grad]
-    opt = torch.optim.AdamW(params, lr=1e-4, betas=(0.9, 0.999), weight_decay=1e-2)
+    opt = torch.optim.AdamW(params, lr=1.5e-4,  # scaled for batch 2 / fewer steps
+                              betas=(0.9, 0.999), weight_decay=1e-2)
     scheduler = DDPMScheduler.from_pretrained(base_src, subfolder="scheduler")
     time_ids = torch.tensor([[RESOLUTION, RESOLUTION, 0, 0, RESOLUTION, RESOLUTION]],
                             device=device, dtype=dtype)
     n = latents.shape[0]
     unet.train()
+    embeds_b = prompt_embeds.repeat(TRAIN_BATCH, 1, 1)
+    pooled_b = pooled.repeat(TRAIN_BATCH, 1)
+    time_ids_b = time_ids.repeat(TRAIN_BATCH, 1)
+    t0 = time.time()
     for step in range(TRAIN_STEPS):
-        clean = latents[torch.randint(0, n, (1,), device=device)]
+        clean = latents[torch.randint(0, n, (TRAIN_BATCH,), device=device)]
         noise = torch.randn_like(clean)
-        t = torch.randint(0, scheduler.config.num_train_timesteps, (1,), device=device).long()
+        t = torch.randint(0, scheduler.config.num_train_timesteps, (TRAIN_BATCH,), device=device).long()
         noisy = scheduler.add_noise(clean.float(), noise.float(), t).to(dtype)
-        pred = unet(noisy, t, prompt_embeds,
-                    added_cond_kwargs={"text_embeds": pooled, "time_ids": time_ids}).sample
+        pred = unet(noisy, t, embeds_b,
+                    added_cond_kwargs={"text_embeds": pooled_b, "time_ids": time_ids_b}).sample
         loss = F.mse_loss(pred.float(), noise.float())
         loss.backward()
         torch.nn.utils.clip_grad_norm_(params, 1.0)
@@ -271,7 +278,7 @@ def train_lora(selfie_paths, out_dir):
     unet.save_lora_adapter(out_dir)
     del unet, opt
     torch.cuda.empty_cache()
-    print("[train] done", flush=True)
+    print(f"[train] done steps={TRAIN_STEPS} batch={TRAIN_BATCH} secs={time.time()-t0:.0f}", flush=True)
 
 
 def _optional(label, fn, *args, **kwargs):
@@ -310,9 +317,14 @@ def generate(lora_dir, style, background, outfit, pack_size):
         _optional("vae_slicing(pipe)", pipe.enable_vae_slicing)
     elif hasattr(getattr(pipe, "vae", None), "enable_slicing"):
         _optional("vae_slicing(vae)", pipe.vae.enable_slicing)
-    # Attention slicing / xformers: optional, version-dependent.
-    if hasattr(pipe, "enable_attention_slicing"):
-        _optional("attention_slicing", pipe.enable_attention_slicing)
+    # NOTE: no attention slicing (saves VRAM, costs speed; fits without).
+    # SDPA mem-efficient backend (T4 has no flash-attn); diffusers uses
+    # SDPA by default when available.
+    try:
+        torch.backends.cuda.enable_mem_efficient_sdp(True)
+        torch.backends.cuda.enable_math_sdp(False)
+    except Exception:
+        pass
     # LoRA load is REQUIRED (identity); adapter naming drifts, so name
     # it explicitly and guard the weight-setting call.
     try:
@@ -334,7 +346,7 @@ def generate(lora_dir, style, background, outfit, pack_size):
             "natural expression, soft studio lighting, photorealistic, "
             "natural skin texture, sharp focus, 85mm portrait lens")
         img = pipe(prompt, negative_prompt=NEGATIVE, width=768, height=1024,
-                   num_inference_steps=30, guidance_scale=6.0,
+                   num_inference_steps=GEN_STEPS, guidance_scale=6.0,
                    generator=torch.Generator("cuda").manual_seed(1000 + i)).images[0]
         buf = io.BytesIO()
         img.save(buf, "JPEG", quality=92)
@@ -367,14 +379,17 @@ def main():
     status = "failed"
     try:
         ensure_deps()
+        print(f"[timing] deps secs={time.time()-started:.0f}", flush=True)
         selfie_paths = download_selfies(cfg["selfie_urls"][:12], work)
         print(f"[job] order={order_id} selfies={len(selfie_paths)}", flush=True)
         lora_dir = os.path.join(work, "lora")
         train_lora(selfie_paths, lora_dir)
+        print(f"[timing] through_train secs={time.time()-started:.0f}", flush=True)
         images = generate(lora_dir, cfg.get("style", "corporate"),
                           cfg.get("background", "studio gray"),
                           cfg.get("outfit", "business suit"),
                           max(1, min(12, int(cfg.get("pack_size", 8)))))
+        print(f"[timing] through_generate secs={time.time()-started:.0f}", flush=True)
         ok = callback(cfg, {"order_id": order_id, "status": "ready", "images_b64": images,
                             "provider": "kaggle",
                             "elapsed_seconds": round(time.time() - started)})
