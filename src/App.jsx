@@ -193,7 +193,7 @@ export default function App() {
   async function startCheckout() {
     if (busy) return;
     setError('');
-    if (files.length < 3) return setError(t('errMin'));
+    if (files.length < 6) return setError(t('errMin'));
     if (!presentation) return setError(t('errPresent'));
     if (!legalAccepted) return setError(t('errLegal'));
     if (!user && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(guestEmail.trim())) return setError(t('errEmail'));
@@ -311,7 +311,7 @@ export default function App() {
             <input ref={fileInput} type="file" accept="image/*" multiple hidden disabled={busy} onChange={onPick} />
             <p className="drop-title">{t('dropTitle')}</p>
             <p>{t('dropNote')}</p>
-            <p className={files.length >= 3 ? 'ok' : 'muted'}>{t('uploaded',{n:files.length})}{files.length >= 3 ? t('readyCheck') : t('addMore',{n:3-files.length})}</p>
+            <p className={files.length >= 6 ? 'ok' : 'muted'}>{t('uploaded',{n:files.length})}{files.length >= 6 ? t('readyCheck') : t('addMore',{n:6-files.length})}</p>
           </div>
           {previews.length > 0 && (
             <div className="previews">

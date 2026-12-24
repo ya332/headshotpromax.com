@@ -122,7 +122,7 @@ submit failures cascade to the next provider. Results return via
 | GET | `/api/health` | Config status |
 | GET | `/api/config` | Public frontend config (Supabase URL + anon key) |
 | POST | `/api/orders` | Create order `{style, background, outfit}` (login required; account email used) |
-| POST | `/api/orders/:id/uploads` | Multipart `selfies` (3–12 images) → private bucket |
+| POST | `/api/orders/:id/uploads` | Multipart `selfies` (6–12 images) → private bucket |
 | POST | `/api/orders/:id/checkout` | Stripe Checkout session ($20) → `{url}`; admin account skips Stripe (free) |
 | GET | `/api/my/orders` | Logged-in user's own orders + signed result URLs |
 | POST | `/api/stripe/webhook` | Marks paid, triggers generation |

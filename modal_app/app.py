@@ -189,7 +189,7 @@ def submit(payload: dict, x_webhook_secret: str | None = None):
     order_id = payload.get("order_id")
     selfie_urls = payload.get("selfie_urls") or []
     callback_url = payload.get("callback_url")
-    if not order_id or len(selfie_urls) < 3 or not callback_url:
+    if not order_id or len(selfie_urls) < 6 or not callback_url:
         raise HTTPException(status_code=400, detail="order_id, >=3 selfie_urls, callback_url required")
     # Modal pipeline is LoRA-only; face_tower runs on Kaggle/Cloudflare.
     # Never silently run LoRA for a face_tower order.

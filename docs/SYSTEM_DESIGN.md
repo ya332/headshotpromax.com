@@ -1,6 +1,6 @@
 # HeadshotProMax — General System Design
 
-Upload 3–12 selfies, pay **$20 once**, get **8 professional AI headshots**.
+Upload 6–12 selfies, pay **$20 once**, get **8 professional AI headshots**.
 Live: https://headshotpromax.onrender.com (custom domain `headshotpromax.com` pending DNS).
 
 ![System design diagram](system-design.svg)
@@ -23,7 +23,7 @@ Live: https://headshotpromax.onrender.com (custom domain `headshotpromax.com` pe
 
 - **Create flow:** pick style (Corporate / Creative / LinkedIn / Executive — example
   portraits are AI-generated fictional people, labeled "AI example"), background, outfit;
-  upload 3–12 selfies; phase-aware spinner (Creating order → Uploading → Starting checkout);
+  upload 6–12 selfies; phase-aware spinner (Creating order → Uploading → Starting checkout);
   green banners: *don't close the tab while uploading*, then *you can close the browser —
   results in My creations in 15–30 minutes*.
 - **IndexedDB draft (`src/draftStore.js`):** selected selfies + look auto-save on-device
@@ -42,7 +42,7 @@ Live: https://headshotpromax.onrender.com (custom domain `headshotpromax.com` pe
 | GET | `/api/health` | Config status, active generation provider |
 | GET | `/api/config` | Public frontend config (Supabase URL + anon key) |
 | POST | `/api/orders` | Create order `{style, background, outfit}` (login required) |
-| POST | `/api/orders/:id/uploads` | Multipart `selfies` (3–12) → private bucket |
+| POST | `/api/orders/:id/uploads` | Multipart `selfies` (6–12) → private bucket |
 | POST | `/api/orders/:id/checkout` | Stripe Checkout ($20) or admin-free → triggers generation |
 | POST | `/api/orders/:id/retry` | Retry a failed generation |
 | GET | `/api/orders/:id` | Status + signed result URLs when ready (UUID link is the access key, email masked) |

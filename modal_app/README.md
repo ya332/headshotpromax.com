@@ -68,7 +68,7 @@ changes — Cloudflare free generation keeps working.
 ## Tuning
 
 - `TRAIN_STEPS` (Modal env / app.py default 900): more steps = stronger
-  identity, more cost. 700–1200 is the sane range for 3–12 selfies.
+  identity, more cost. 700–1200 is the sane range for 6–12 selfies.
   More/better selfies (10–15, varied angles) help more than steps.
 - LoRA rank 16, lr 1e-4, adapter weight 0.9 at generation.
 

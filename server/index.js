@@ -369,7 +369,7 @@ async function triggerCloudflareGeneration(order) {
   await updateOrder(order.id, { status: 'generating', error: null, generation_provider: 'cloudflare' });
   const { data: files } = await supabase.storage.from('selfies').list(order.id);
   const selfiePaths = (files || []).map((f) => `${order.id}/${f.name}`).sort();
-  if (!selfiePaths.length) throw new Error('No uploaded selfies found for this order.');
+  if (selfiePaths.length < 6) throw new Error('Upload at least 6 selfies for this order.');
   const selfies = [];
   for (const path of selfiePaths) {
     const { data, error } = await supabase.storage.from('selfies').download(path);
@@ -416,7 +416,7 @@ async function triggerModalGeneration(order) {
   if (!supabase) throw new Error('Supabase is required for generation (selfie storage).');
   const { data: files } = await supabase.storage.from('selfies').list(order.id);
   const selfiePaths = (files || []).map((f) => `${order.id}/${f.name}`).sort();
-  if (selfiePaths.length < 3) throw new Error('No uploaded selfies found for this order.');
+  if (selfiePaths.length < 6) throw new Error('Upload at least 6 selfies for this order.');
   const selfieUrls = [];
   for (const p of selfiePaths.slice(0, 12)) {
     const { data, error } = await supabase.storage.from('selfies').createSignedUrl(p, 7200);
@@ -458,7 +458,7 @@ async function signedSelfieUrls(order, providerLabel) {
   if (!supabase) throw new Error('Supabase is required for generation (selfie storage).');
   const { data: files } = await supabase.storage.from('selfies').list(order.id);
   const selfiePaths = (files || []).map((f) => `${order.id}/${f.name}`).sort();
-  if (selfiePaths.length < 3) throw new Error('No uploaded selfies found for this order.');
+  if (selfiePaths.length < 6) throw new Error('Upload at least 6 selfies for this order.');
   const urls = [];
   for (const p of selfiePaths.slice(0, 12)) {
     const { data, error } = await supabase.storage.from('selfies').createSignedUrl(p, 7200);
@@ -804,7 +804,7 @@ app.post('/api/orders/:id/uploads', rateLimit(10, 60_000), upload.array('selfies
     (b.toString('ascii',0,4)==='RIFF'&&b.toString('ascii',8,12)==='WEBP') ||
     ['ftypheic','ftypheix','ftypmif1','ftypmsf1'].includes(b.toString('ascii',4,12));
   if (files.some((f)=>!magicOk(f.buffer))) return res.status(400).json({ error: 'One file is not a valid JPG, PNG, WebP or HEIC image.' });
-  if (files.length < 3) return res.status(400).json({ error: 'Upload at least 3 selfies.' });
+  if (files.length < 6) return res.status(400).json({ error: 'Upload at least 6 selfies.' });
   if (files.length > 12) return res.status(400).json({ error: 'Upload at most 12 selfies.' });
   try {
     const paths = [];
@@ -831,8 +831,8 @@ app.post('/api/orders/:id/uploads', rateLimit(10, 60_000), upload.array('selfies
 app.post('/api/orders/:id/checkout', rateLimit(5, 60_000), optionalAuth, async (req, res) => {
   const order = await getOrder(req.params.id);
   if (!order) return res.status(404).json({ error: 'Order not found.' });
-  if (!order.upload_paths || order.upload_paths.length < 3) {
-    return res.status(400).json({ error: 'Upload at least 3 selfies before checkout.' });
+  if (!order.upload_paths || order.upload_paths.length < 6) {
+    return res.status(400).json({ error: 'Upload at least 6 selfies before checkout.' });
   }
   if (['paid', 'generating', 'ready'].includes(order.status)) {
     return res.status(409).json({ error: 'This order has already been paid.' });
