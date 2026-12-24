@@ -28,6 +28,22 @@ async function authHeaders(session) {
   return session?.access_token ? { Authorization: `Bearer ${session.access_token}` } : {};
 }
 
+// Uniform loading state everywhere: spinner + loading bar.
+// progress=null -> indeterminate slide; 0-100 -> determinate fill.
+function Loading({ label = 'Loading…', progress = null, compact = false }) {
+  const pct = progress == null ? null : Math.max(0, Math.min(100, Math.round(progress)));
+  return (
+    <div className={`app-loading ${compact ? 'app-loading-compact' : ''}`} role="status" aria-busy="true" aria-live="polite">
+      <div className="spinner" aria-hidden="true" />
+      <p className="app-loading-text">{label}{pct != null ? ` ${pct}%` : ''}</p>
+      <div className="loading-bar" role="progressbar" aria-label={label}
+        aria-valuemin={pct != null ? 0 : undefined} aria-valuemax={pct != null ? 100 : undefined} aria-valuenow={pct ?? undefined}>
+        <span className={pct != null ? 'loading-fill' : ''} style={pct != null ? { width: `${pct}%` } : undefined} />
+      </div>
+    </div>
+  );
+}
+
 // Example portraits are AI-generated fictional people — not real customers.
 const STYLES = [
   { id: 'corporate', label: 'Corporate', desc: 'Classic, boardroom-ready', img: STYLE_IMAGES.corporate, alt: 'AI example of the Corporate style: fictional woman in a navy suit' },
@@ -118,6 +134,7 @@ export default function App() {
   const [presentation, setPresentation] = useState(''); // required, no default assumption
   const { session, user, supabase } = useAuth();
   const [phase, setPhase] = useState(''); // '' | 'creating' | 'uploading' | 'checkout'
+  const [uploadPct, setUploadPct] = useState(0);
   const busy = phase !== '';
   const [error, setError] = useState('');
   const [draftRestored, setDraftRestored] = useState(false);
@@ -175,11 +192,21 @@ export default function App() {
       const { order, error: orderError } = await orderRes.json();
       if (!orderRes.ok) throw new Error(orderError || 'Could not create order.');
 
-      setPhase('uploading');
+      setPhase('uploading'); setUploadPct(0);
       const form = new FormData();
       files.forEach((f) => form.append('selfies', f));
-      const upRes = await fetch(`/api/orders/${order.id}/uploads`, { method: 'POST', body: form });
-      if (!upRes.ok) throw new Error((await upRes.json()).error || 'Upload failed.');
+      await new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', `/api/orders/${order.id}/uploads`);
+        xhr.upload.onprogress = (e) => { if (e.lengthComputable) setUploadPct((e.loaded / e.total) * 100); };
+        xhr.onload = () => {
+          let json = {}; try { json = JSON.parse(xhr.responseText || '{}'); } catch {}
+          if (xhr.status >= 200 && xhr.status < 300) { setUploadPct(100); resolve(json); }
+          else reject(new Error(json.error || 'Upload failed.'));
+        };
+        xhr.onerror = () => reject(new Error('Upload failed.'));
+        xhr.send(form);
+      });
       await clearDraft(); setDraftRestored(false);
 
       setPhase('checkout');
@@ -314,6 +341,8 @@ export default function App() {
             {busy && <span className="btn-spinner" aria-hidden="true" />}
             <span role="status">{phase === 'creating' ? 'Creating order…' : phase === 'uploading' ? `Uploading ${files.length} selfies…` : phase === 'checkout' ? 'Starting checkout…' : user ? 'Continue to checkout — $20' : 'Log in to continue'}</span>
           </button>
+          {busy && <Loading compact label={phase === 'creating' ? 'Creating your order…' : phase === 'uploading' ? `Uploading ${files.length} selfies…` : 'Starting checkout…'}
+            progress={phase === 'creating' ? 12 : phase === 'uploading' ? 15 + uploadPct * 0.7 : 92} />}
           {busy && <div className="green-banner" role="alert">⚠️ <strong>Don't close this tab while uploading!</strong><span>Hang tight — once checkout finishes, you can close it.</span></div>}
           <p className="muted center">Your photos are stored privately and only used to generate your headshots.</p>
         </div>
@@ -366,6 +395,7 @@ function OrderStatus({ orderId, onReset }) {
   const { user, supabase } = useAuth();
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
+  const [imgsLoaded, setImgsLoaded] = useState(0);
 
   useEffect(() => {
     let stop = false;
@@ -395,18 +425,21 @@ function OrderStatus({ orderId, onReset }) {
           <a className="btn btn-ghost btn-lg" href="/my">My creations</a>
         </div>
         {error && <p className="error">{error}</p>}
-        {!data && !error && <p>Loading your order…</p>}
+        {!data && !error && <Loading label="Loading your order…" />}
         {data && (
           <>
             <p className="status-line">{STATUS_COPY[status] || status}</p>
             <p className="muted">Order for {data.order.email} · {data.order.style} · {data.order.background} · {data.order.outfit}{data.order.presentation ? ` · ${data.order.presentation}` : ''}</p>
-            {['generating', 'paid', 'queued_for_generation'].includes(status) && <><div className="spinner" aria-label="Working" /><div className="green-banner" role="status">✓ <strong>You can close this browser now</strong><span>Generation runs on our servers — results in <a className="link" href="/my">My creations</a> in 15–30 minutes. We'll also email you.</span></div></>}
+            {['generating', 'paid', 'queued_for_generation'].includes(status) && <><Loading label="Generating your headshots…" /><div className="green-banner" role="status">✓ <strong>You can close this browser now</strong><span>Generation runs on our servers — results in <a className="link" href="/my">My creations</a> in 15–30 minutes. We'll also email you.</span></div></>}
             {status === 'failed' && <div className="status-actions"><button className="btn btn-primary btn-lg" onClick={async()=>{await fetch(`/api/orders/${orderId}/retry`,{method:'POST'});window.location.reload();}}>Retry generation</button><a className="btn btn-ghost btn-lg" href={`/support?order=${orderId}`}>File a support ticket</a></div>}
+            {data.results?.length > 0 && imgsLoaded < data.results.length && (
+              <Loading compact label="Loading your headshots…" progress={(imgsLoaded / data.results.length) * 100} />
+            )}
             {data.results?.length > 0 && (
               <div className="gallery">
                 {data.results.map((r, i) => (
                   <figure key={r.path}>
-                    <img src={r.url} alt={`Generated headshot ${i + 1}`} />
+                    <img src={r.url} alt={`Generated headshot ${i + 1}`} onLoad={() => setImgsLoaded((n) => n + 1)} onError={() => setImgsLoaded((n) => n + 1)} />
                     <a className="btn btn-primary" href={r.url} download={`headshot-${i + 1}.png`}>Download</a>
                   </figure>
                 ))}
@@ -475,7 +508,7 @@ function AuthPage() {
       <main className="status-card auth-card">
         <h1>{mode === 'signup' ? 'Create your account' : 'Welcome back'}</h1>
         {(params.get('next') || '').includes('#start') && <p className="notice-note">Your selected photos are saved on this device — after login you'll return to them, no re-upload.</p>}
-        {authLoading && <p>Loading…</p>}
+        {authLoading && <Loading compact label="Loading…" />}
         {!authLoading && authError && !user && <p className="notice-note">Login unavailable, try again.</p>}
         {user && <p className="status-line">Logged in as {user.email}</p>}
         {!authLoading && !authError && !user && (
@@ -484,7 +517,8 @@ function AuthPage() {
             <label>Password<input type="password" required minLength={6} autoComplete={mode === 'signup' ? 'new-password' : 'current-password'} value={password} onChange={(e) => setPassword(e.target.value)} /></label>
           {error && <p className="error">{error}</p>}
             {notice && <p className="notice-note">{notice}</p>}
-            <button className="btn btn-primary btn-lg btn-block" disabled={busy}>{busy ? 'Working…' : mode === 'signup' ? 'Sign up' : 'Log in'}</button>
+            <button className="btn btn-primary btn-lg btn-block" disabled={busy} aria-busy={busy}>{busy && <span className="btn-spinner" aria-hidden="true" />}{busy ? 'Working…' : mode === 'signup' ? 'Sign up' : 'Log in'}</button>
+            {busy && <Loading compact label={mode === 'signup' ? 'Creating your account…' : 'Logging you in…'} />}
           </form>
         )}
         {user && <div className="status-actions"><a className="btn btn-primary btn-lg" href="/my">My creations</a><a className="btn btn-ghost btn-lg" href="/">← Back to home</a></div>}
@@ -524,7 +558,7 @@ function MyCreationsPage() {
           <a className="btn btn-primary" href="/#start">Create new headshots</a>
         </div>
         <p className="muted">Orders keep generating on our servers even if you close your browser — check back here in 15–30 minutes, or wait for our email.</p>
-        {authLoading && <p>Loading…</p>}
+        {authLoading && <Loading compact label="Loading…" />}
         {!authLoading && authError && !user && <p className="notice-note">Login unavailable, try again.</p>}
         {!authLoading && !authError && !user && (
           <><p>Log in to see your creations.</p>
@@ -532,10 +566,8 @@ function MyCreationsPage() {
         )}
         {user && error && <p className="error">{error}</p>}
         {user && !error && orders === null && (
-          <div className="creations-loading" role="status" aria-busy="true" aria-live="polite">
-            <div className="spinner" aria-hidden="true" />
-            <p className="creations-loading-text">Loading your creations…</p>
-            <div className="loading-bar" aria-hidden="true"><span /></div>
+          <div className="creations-loading">
+            <Loading label="Loading your creations…" />
             {[0, 1, 2].map((i) => (
               <div key={i} className="creation-card creation-skeleton" aria-hidden="true">
                 <div className="skeleton-thumb" />
@@ -596,6 +628,7 @@ function AdminPage() {
   const [tickets, setTickets] = useState(null);
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
+  const [imgsLoaded, setImgsLoaded] = useState(0);
   const [loading, setLoading] = useState(false);
 
   async function load() {
@@ -620,7 +653,7 @@ function AdminPage() {
       <SiteNav user={user} supabase={supabase} />
       <main className="admin-card">
         <h1>Admin — creation logs</h1>
-        {authLoading && <p>Loading…</p>}
+        {authLoading && <Loading compact label="Loading…" />}
         {!authLoading && authError && !user && <p className="notice-note">Login unavailable, try again.</p>}
         {!authLoading && !authError && !user && (
           <><p>Log in with the admin account to see creation logs.</p>
@@ -630,7 +663,7 @@ function AdminPage() {
         {user && !error && (
           <>
             <p><button className="btn btn-primary" disabled={loading} onClick={load}>{loading ? 'Refreshing…' : 'Refresh logs'}</button></p>
-            {!data && loading && <p>Loading logs…</p>}
+            {loading && <Loading compact label={data ? 'Refreshing logs…' : 'Loading logs & tickets…'} />}
             {data && <>
               <h2 className="admin-h2">Support tickets ({tickets?.length ?? '…'})</h2>
               {tickets?.length === 0 && <p className="muted">No support tickets yet.</p>}
@@ -751,8 +784,10 @@ function SupportPage() {
               {busy && <span className="btn-spinner" aria-hidden="true" />}
               <span>{busy ? 'Sending…' : 'Send support ticket'}</span>
             </button>
+            {busy && <Loading compact label="Sending your ticket…" />}
           </form>
         )}
+        {user && mine === null && <Loading compact label="Loading your tickets…" />}
         {user && mine?.length > 0 && (
           <>
             <h2 className="admin-h2">Your tickets</h2>

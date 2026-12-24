@@ -393,3 +393,11 @@ input:disabled { opacity: .65; }
   .creation-actions { width: 100%; }
   .creation-actions .btn { width: 100%; }
 }
+
+/* Uniform Loading component (spinner + bar) used across all flows */
+.app-loading { text-align: center; padding: .5rem 0 1rem; }
+.app-loading .spinner { margin: 1.2rem auto .8rem; }
+.app-loading-compact .spinner { width: 36px; height: 36px; border-width: 4px; margin: .9rem auto .6rem; }
+.app-loading-text { font-weight: 700; color: #fff; margin: 0 0 1rem; }
+.app-loading .loading-bar { margin-bottom: .5rem; }
+.loading-bar span.loading-fill { animation: none; transition: width .25s ease; }
