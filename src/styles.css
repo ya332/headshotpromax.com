@@ -271,3 +271,87 @@ input[type="password"], input[type="text"] {
 }
 .green-banner span { display: block; font-size: 1rem; font-weight: 600; margin-top: .35rem; }
 .green-banner a { color: #fff; text-decoration: underline; }
+
+/* ============================================================
+   Design system v2 — dark premium, uniform across every page
+   (landing / create / order / creations / support / admin / auth)
+   ============================================================ */
+:root {
+  --navy: #f8fafc;            /* headings on dark */
+  --ink: #e2e8f0;
+  --muted: #94a3b8;
+  --blue: #38bdf8;
+  --blue-dark: #7dd3fc;
+  --violet: #a78bfa;
+  --bg: #070b14;
+  --card: #0d1526;
+  --card-2: #111c33;
+  --border: rgba(148,163,184,.18);
+  --shadow-sm: 0 1px 2px rgba(0,0,0,.4), 0 12px 32px -12px rgba(0,0,0,.55);
+  --shadow-lg: 0 32px 80px -24px rgba(56,189,248,.28), 0 24px 64px -24px rgba(0,0,0,.7);
+  --radius: 20px;
+}
+body { background:
+  radial-gradient(70rem 34rem at 15% -10%, rgba(56,189,248,.14), transparent 60%),
+  radial-gradient(60rem 30rem at 90% 0%, rgba(167,139,250,.13), transparent 60%),
+  var(--bg); background-attachment: fixed; }
+::selection { background: rgba(56,189,248,.35); }
+
+/* Nav */
+.nav { background: rgba(7,11,20,.78); border-bottom: 1px solid var(--border); }
+.nav-links { color: var(--muted); }
+.nav-links a:hover { color: #fff; }
+.logo { color: #fff; }
+.btn-ghost { background: rgba(148,163,184,.08); color: var(--ink); border: 1px solid var(--border); box-shadow: none; }
+.btn-ghost:hover { background: rgba(148,163,184,.16); }
+.btn-primary { background: linear-gradient(135deg, #0284c7, #7c3aed); box-shadow: 0 10px 32px -8px rgba(56,189,248,.55); }
+.btn:focus-visible, a:focus-visible, summary:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+
+/* Hero / sections */
+.hero { background: transparent; }
+.hero-card { background: rgba(13,21,38,.82); border-color: var(--border); }
+.hero-card p { color: var(--muted); }
+.hero-card p strong, .hero-sub { color: #fff; }
+.hero-checks li { background: rgba(148,163,184,.08); border-color: var(--border); color: var(--ink); }
+.section-alt { background: rgba(13,21,38,.55); border-block-color: var(--border); }
+.step, .style-card, .builder, .price-card, details, .creation-card, .table-wrap {
+  background: var(--card); border-color: var(--border); box-shadow: var(--shadow-sm); color: var(--ink);
+}
+.step p, .style-card small, details p, .footer { color: var(--muted); }
+.style-card.selected { border-color: var(--blue); box-shadow: 0 16px 44px -14px rgba(56,189,248,.5); background: var(--card-2); }
+.dropzone { border-color: rgba(56,189,248,.4); background: linear-gradient(180deg, rgba(56,189,248,.08), rgba(13,21,38,.6)); }
+.dropzone:hover { border-color: var(--blue); }
+.drop-title { color: #fff; }
+.options-grid label, .auth-form label { color: var(--ink); }
+select, input[type="email"], input[type="password"], input[type="text"], textarea {
+  font: inherit; padding: .8rem .95rem; border: 1.5px solid var(--border); border-radius: 14px;
+  background: #0a1220; color: var(--ink); width: 100%; transition: border-color .15s, box-shadow .15s;
+}
+textarea { resize: vertical; min-height: 8rem; line-height: 1.55; }
+select:focus, input:focus, textarea:focus { outline: none; border-color: var(--blue); box-shadow: 0 0 0 4px rgba(56,189,248,.18); }
+input:disabled { opacity: .65; }
+::placeholder { color: #64748b; }
+.notice-note { background: rgba(251,191,36,.1); color: #fcd34d; border-color: rgba(251,191,36,.35); }
+.error { background: rgba(248,113,113,.1); color: #fca5a5; border-color: rgba(248,113,113,.35); }
+.link { color: var(--blue); }
+.footer { background: rgba(13,21,38,.6); border-top-color: var(--border); }
+.footer a:hover { color: var(--blue); }
+
+/* Status / auth / support / admin pages */
+.status-page { background: transparent; }
+.status-card p { color: var(--muted); }
+.status-line { color: #fff !important; }
+.support-card { max-width: 640px; text-align: left; }
+.support-card h1, .support-card > p { text-align: center; }
+.ticket-card { text-align: left; }
+.ticket-message { white-space: pre-wrap; color: var(--ink) !important; line-height: 1.6; }
+.admin-card h1, .admin-h2 { color: #fff; }
+.logs-table th { color: #fff; background: var(--card-2); }
+.logs-table th, .logs-table td { border-bottom-color: var(--border); }
+.badge { background: rgba(56,189,248,.14); color: var(--blue-dark); }
+.badge-ready { background: rgba(74,222,128,.14); color: #86efac; }
+.badge-failed { background: rgba(248,113,113,.14); color: #fca5a5; }
+.badge-generating, .badge-queued_for_generation, .badge-paid { background: rgba(251,191,36,.14); color: #fcd34d; }
+.spinner { border-color: rgba(56,189,248,.2); border-top-color: var(--blue); }
+.gallery img { box-shadow: var(--shadow-lg); }
+.green-banner { background: linear-gradient(135deg, #15803d, #166534); border-color: #22c55e; }

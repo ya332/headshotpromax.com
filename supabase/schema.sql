@@ -91,6 +91,28 @@ create table if not exists public.profiles (
   created_at timestamptz not null default now()
 );
 
+-- Support tickets from /support (server inserts via service role; admin reads
+-- via /api/admin/tickets). Safe to re-run.
+create table if not exists public.support_tickets (
+  id uuid primary key default gen_random_uuid(),
+  email text not null,
+  user_id uuid references auth.users (id) on delete set null,
+  subject text not null,
+  message text not null,
+  order_id text,
+  status text not null default 'open' check (status in ('open','closed')),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+create index if not exists support_tickets_created_idx on public.support_tickets (created_at desc);
+create index if not exists support_tickets_status_idx on public.support_tickets (status);
+alter table public.support_tickets enable row level security;
+drop policy if exists "users read own tickets" on public.support_tickets;
+create policy "users read own tickets" on public.support_tickets
+  for select to authenticated using (auth.uid() = user_id);
+-- No anon/authenticated insert/update policies: the server (service role)
+-- creates tickets and the admin API changes status.
+
 -- Creation/generation event log, written by the server (service role),
 -- read only via the admin API. Safe to re-run; add this table by re-running
 -- this whole file in the SQL Editor.

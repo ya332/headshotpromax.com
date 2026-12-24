@@ -46,6 +46,7 @@ const generationProvider = modalReady ? 'modal' : kaggleReady ? 'kaggle' : cloud
 // Orders here vanish on restart; production must set Supabase env vars.
 const demoOrders = new Map();
 const demoLogs = []; // generation events in demo mode (no Supabase)
+const demoTickets = []; // support tickets fallback (no Supabase / table not created yet)
 // Admin is enforced server-side only; the frontend merely shows/hides links.
 const ADMIN_EMAIL = 'alparslanyigitcan@gmail.com';
 
@@ -785,6 +786,102 @@ app.get('/api/my/orders', rateLimit(60, 60_000), requireAuth, async (req, res) =
     console.error('[my/orders]', err.code || '', err.message);
     res.status(500).json({ error: 'Could not load your creations.' });
   }
+});
+
+
+// ---------- Support tickets ----------
+// Primary store: public.support_tickets (see supabase/schema.sql). Until that
+// table is created in Supabase, fall back to generation_logs rows with
+// event='support_ticket' so no ticket is ever lost.
+const isMissingTable = (e) => e && (e.code === '42P01' || e.code === 'PGRST205' || /support_tickets/.test(e.message || ''));
+async function storeTicket(t) {
+  demoTickets.unshift(t);
+  if (!supabase) return 'memory';
+  const { data, error } = await supabase.from('support_tickets')
+    .insert({ id: t.id, email: t.email, user_id: t.user_id, subject: t.subject,
+      message: t.message, order_id: t.order_id, status: 'open' })
+    .select('id,status,created_at').single();
+  if (!error) { Object.assign(t, data); return 'support_tickets'; }
+  if (!isMissingTable(error)) throw error;
+  const detail = JSON.stringify({ id: t.id, email: t.email, subject: t.subject,
+    order_id: t.order_id, message: t.message }).slice(0, 4000);
+  const log = await supabase.from('generation_logs')
+    .insert({ order_id: null, event: 'support_ticket', detail });
+  if (log.error) throw log.error;
+  return 'fallback_log';
+}
+async function listTickets() {
+  if (!supabase) return demoTickets;
+  const { data, error } = await supabase.from('support_tickets')
+    .select('*').order('created_at', { ascending: false }).limit(200);
+  if (!error) return data || [];
+  if (!isMissingTable(error)) throw error;
+  const logs = await supabase.from('generation_logs').select('*')
+    .in('event', ['support_ticket', 'support_ticket_status'])
+    .order('created_at', { ascending: false }).limit(400);
+  if (logs.error) return demoTickets;
+  const byId = new Map();
+  for (const row of [...(logs.data || [])].reverse()) {
+    try {
+      const d = JSON.parse(row.detail || '{}');
+      if (row.event === 'support_ticket' && d.id) {
+        byId.set(d.id, { id: d.id, email: d.email, subject: d.subject, message: d.message,
+          order_id: d.order_id || null, status: 'open', created_at: row.created_at });
+      } else if (row.event === 'support_ticket_status' && byId.has(d.id)) {
+        byId.get(d.id).status = d.status;
+      }
+    } catch { /* ignore malformed log rows */ }
+  }
+  const stored = [...byId.values()].sort((a,b)=>String(b.created_at).localeCompare(String(a.created_at)));
+  const seen = new Set(stored.map(t=>t.id));
+  return [...demoTickets.filter(t=>!seen.has(t.id)), ...stored];
+}
+app.post('/api/support/tickets', rateLimit(5, 600_000), optionalAuth, async (req, res) => {
+  const email = (req.user?.email || String(req.body?.email || '')).trim().toLowerCase();
+  const subject = String(req.body?.subject || '').trim().slice(0, 120);
+  const message = String(req.body?.message || '').trim().slice(0, 4000);
+  const orderId = String(req.body?.order_id || '').trim().slice(0, 64) || null;
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ error: 'A valid email is required so we can reply.' });
+  if (subject.length < 3) return res.status(400).json({ error: 'Please add a short subject.' });
+  if (message.length < 10) return res.status(400).json({ error: 'Please describe the problem (at least 10 characters).' });
+  const ticket = { id: crypto.randomUUID(), email, user_id: req.user?.id || null,
+    subject, message, order_id: orderId, status: 'open', created_at: new Date().toISOString() };
+  try {
+    const stored = await storeTicket(ticket);
+    console.log(`[support] ticket ${ticket.id} from ${maskEmail(email)} stored=${stored}`);
+    res.status(201).json({ ticket: { id: ticket.id, status: 'open', created_at: ticket.created_at }, stored });
+  } catch (err) {
+    console.error('[support] create failed', err.code || '', err.message);
+    res.status(500).json({ error: 'Could not send your ticket. Please try again.' });
+  }
+});
+app.get('/api/support/tickets', rateLimit(30, 60_000), requireAuth, async (req, res) => {
+  try {
+    const all = await listTickets();
+    res.json({ tickets: all.filter(t => t.user_id === req.user.id || t.email === req.user.email) });
+  } catch (err) { console.error('[support] list mine', err.message); res.status(500).json({ error: 'Could not load your tickets.' }); }
+});
+app.get('/api/admin/tickets', rateLimit(30, 60_000), requireAdmin, async (req, res) => {
+  try { res.json({ tickets: await listTickets() }); }
+  catch (err) { console.error('[admin/tickets]', err.message); res.status(500).json({ error: 'Could not load tickets.' }); }
+});
+app.patch('/api/admin/tickets/:id', rateLimit(30, 60_000), requireAdmin, async (req, res) => {
+  const status = req.body?.status;
+  if (!['open', 'closed'].includes(status)) return res.status(400).json({ error: 'Status must be open or closed.' });
+  const local = demoTickets.find(t => t.id === req.params.id);
+  if (local) local.status = status;
+  try {
+    if (supabase) {
+      const { error } = await supabase.from('support_tickets')
+        .update({ status, updated_at: new Date().toISOString() }).eq('id', req.params.id);
+      if (error && isMissingTable(error)) {
+        const log = await supabase.from('generation_logs').insert({ order_id: null,
+          event: 'support_ticket_status', detail: JSON.stringify({ id: req.params.id, status }) });
+        if (log.error) throw log.error;
+      } else if (error) throw error;
+    }
+    res.json({ ok: true, id: req.params.id, status });
+  } catch (err) { console.error('[admin/tickets] patch', err.message); res.status(500).json({ error: 'Could not update ticket.' }); }
 });
 
 // ---------- Admin logs (admin email only, enforced above) ----------

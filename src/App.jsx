@@ -95,6 +95,7 @@ function SiteNav({ user, supabase, landing = false, current = '' }) {
         {user
           ? <a className={`btn ${current === 'my' ? 'btn-primary' : 'btn-ghost'}`} href="/my" aria-current={current === 'my' ? 'page' : undefined}>My creations</a>
           : <a className="btn btn-ghost" href="/login">Log in</a>}
+        <a className={`btn ${current === 'support' ? 'btn-primary' : 'btn-ghost'}`} href="/support" aria-current={current === 'support' ? 'page' : undefined}>Support</a>
         <a className="btn btn-primary" href="/#start">Create</a>
         {user && supabase && (
           <button className="btn btn-ghost nav-logout" onClick={async () => { await supabase.auth.signOut(); window.location.href = '/'; }}>Log out</button>
@@ -163,6 +164,7 @@ export default function App() {
   if (window.location.pathname === '/login') return <AuthPage />;
   if (window.location.pathname === '/admin') return <AdminPage />;
   if (window.location.pathname === '/my') return <MyCreationsPage />;
+  if (window.location.pathname === '/support') return <SupportPage />;
   if (orderId) return <OrderStatus orderId={orderId} onReset={() => { setOrderId(null); window.history.replaceState({}, '', '/'); }} />;
   if (window.location.pathname !== '/') return <NotFoundPage />;
 
@@ -295,7 +297,7 @@ export default function App() {
       <footer className="footer">
         <Logo />
         <p>© {new Date().getFullYear()} HeadshotProMax.com — Professional headshots, minus the studio.</p>
-        <p><a href="/">Home</a> · <a href="/#start">Create headshots</a> · <a href="/my">My creations</a> · <a href="/privacy">Privacy</a> · <a href="/terms">Terms</a> · <a href="/admin">Admin</a></p>
+        <p><a href="/">Home</a> · <a href="/#start">Create headshots</a> · <a href="/my">My creations</a> · <a href="/support">Support</a> · <a href="/privacy">Privacy</a> · <a href="/terms">Terms</a> · <a href="/admin">Admin</a></p>
         <p className="muted">AI-generated images may not be a perfect likeness. Keep your order link private — it is your access key to your gallery.</p>
       </footer>
     </div>
@@ -310,7 +312,7 @@ const STATUS_COPY = {
   queued_for_generation: 'Payment confirmed — your order is queued. You can close this tab now — it takes 15–30 minutes, and results will appear in My creations / by email.',
   generating: 'Generating your headshots on our servers… this usually takes 15–30 minutes. ✅ You can close this tab now — results will appear in My creations and we\'ll email you when they\'re ready.',
   ready: 'Your headshots are ready!',
-  failed: 'Something went wrong during generation. Contact support and we will make it right.',
+  failed: 'Something went wrong during generation — file a support ticket below and we will make it right.',
 };
 
 function OrderStatus({ orderId, onReset }) {
@@ -352,7 +354,7 @@ function OrderStatus({ orderId, onReset }) {
             <p className="status-line">{STATUS_COPY[status] || status}</p>
             <p className="muted">Order for {data.order.email} · {data.order.style} · {data.order.background} · {data.order.outfit}</p>
             {['generating', 'paid', 'queued_for_generation'].includes(status) && <><div className="spinner" aria-label="Working" /><div className="green-banner" role="status">✓ <strong>You can close this browser now</strong><span>Generation runs on our servers — results in <a className="link" href="/my">My creations</a> in 15–30 minutes. We'll also email you.</span></div></>}
-            {status === 'failed' && <button className="btn btn-primary" onClick={async()=>{await fetch(`/api/orders/${orderId}/retry`,{method:'POST'});window.location.reload();}}>Retry generation</button>}
+            {status === 'failed' && <div className="status-actions"><button className="btn btn-primary btn-lg" onClick={async()=>{await fetch(`/api/orders/${orderId}/retry`,{method:'POST'});window.location.reload();}}>Retry generation</button><a className="btn btn-ghost btn-lg" href={`/support?order=${orderId}`}>File a support ticket</a></div>}
             {data.results?.length > 0 && (
               <div className="gallery">
                 {data.results.map((r, i) => (
@@ -383,9 +385,9 @@ function LegalPage({ kind }) {
       <h1>{privacy ? 'Privacy Policy' : 'Terms of Service'}</h1>
       {privacy ? <>
         <p>We collect your email and the selfies you upload only to create and deliver your headshots. Photos are stored in a private bucket, sent to our AI generation provider (Cloudflare Workers AI) to produce your pack, and results are delivered through private, expiring links. Payment is processed by Stripe; we never see your card number.</p>
-        <p>We do not sell your photos or use them to train models. To request deletion of your photos and results, contact support with your order link. Keep that link private — anyone with it can view your gallery.</p>
+        <p>We do not sell your photos or use them to train models. To request deletion of your photos and results, contact <a className="link" href="/support">support</a> with your order link. Keep that link private — anyone with it can view your gallery.</p>
       </> : <>
-        <p>HeadshotProMax provides a pack of 8 AI-generated headshots for a one-time $20 payment. No subscription. AI results vary and may not be a perfect likeness; if generation fails entirely, contact support for a retry or refund.</p>
+        <p>HeadshotProMax provides a pack of 8 AI-generated headshots for a one-time $20 payment. No subscription. AI results vary and may not be a perfect likeness; if generation fails entirely, contact <a className="link" href="/support">support</a> for a retry or refund.</p>
         <p>Only upload photos of yourself, or photos you have permission to use. You receive a license to use your generated headshots for personal and professional purposes.</p>
       </>}
     </main></div>
@@ -510,6 +512,7 @@ function MyCreationsPage() {
 
 function AdminPage() {
   const { session, user, authLoading, authError, supabase } = useAuth();
+  const [tickets, setTickets] = useState(null);
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
@@ -518,6 +521,9 @@ function AdminPage() {
     if (!session) return;
     setLoading(true); setError('');
     try {
+      const tres = await fetch('/api/admin/tickets', { headers: await authHeaders(session) });
+      const tjson = await tres.json();
+      if (tres.ok) setTickets(tjson.tickets);
       const res = await fetch('/api/admin/logs', { headers: await authHeaders(session) });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || 'Could not load logs.');
@@ -545,6 +551,23 @@ function AdminPage() {
             <p><button className="btn btn-primary" disabled={loading} onClick={load}>{loading ? 'Refreshing…' : 'Refresh logs'}</button></p>
             {!data && loading && <p>Loading logs…</p>}
             {data && <>
+              <h2 className="admin-h2">Support tickets ({tickets?.length ?? '…'})</h2>
+              {tickets?.length === 0 && <p className="muted">No support tickets yet.</p>}
+              {tickets?.map((t) => (
+                <section key={t.id} className="creation-card ticket-card">
+                  <p><span className={`badge ${t.status === 'open' ? 'badge-generating' : 'badge-ready'}`}>{t.status}</span>{' '}
+                    <strong>{t.subject}</strong><br />
+                    <span className="muted">{t.email} · {new Date(t.created_at).toLocaleString()}{t.order_id ? <> · order <a className="link" href={`/?order=${t.order_id}`}>{String(t.order_id).slice(0, 8)}…</a></> : ''}</span></p>
+                  <p className="ticket-message">{t.message}</p>
+                  <button className="btn btn-ghost" onClick={async () => {
+                    const next = t.status === 'open' ? 'closed' : 'open';
+                    const r = await fetch(`/api/admin/tickets/${t.id}`, { method: 'PATCH',
+                      headers: { 'Content-Type': 'application/json', ...(await authHeaders(session)) },
+                      body: JSON.stringify({ status: next }) });
+                    if (r.ok) setTickets((prev) => prev.map((x) => x.id === t.id ? { ...x, status: next } : x));
+                  }}>{t.status === 'open' ? 'Close ticket' : 'Reopen ticket'}</button>
+                </section>
+              ))}
               <h2 className="admin-h2">Orders ({data.orders.length})</h2>
               <div className="table-wrap"><table className="logs-table">
                 <thead><tr><th>Created</th><th>Email</th><th>Status</th><th>Look</th><th>Paid</th><th>Photos</th><th>Results</th><th>Error</th></tr></thead>
@@ -575,6 +598,91 @@ function AdminPage() {
                 </tbody>
               </table></div>
             </>}
+          </>
+        )}
+      </main>
+    </div>
+  );
+}
+
+function SupportPage() {
+  const { session, user, supabase } = useAuth();
+  const params = new URLSearchParams(window.location.search);
+  const [email, setEmail] = useState('');
+  const [subject, setSubject] = useState('');
+  const [message, setMessage] = useState('');
+  const [orderId, setOrderId] = useState(params.get('order') || '');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [sent, setSent] = useState(null);
+  const [mine, setMine] = useState(null);
+  useEffect(() => { if (user?.email) setEmail(user.email); }, [user?.email]);
+  useEffect(() => {
+    if (!session) return;
+    (async () => {
+      try {
+        const res = await fetch('/api/support/tickets', { headers: await authHeaders(session) });
+        const json = await res.json();
+        if (res.ok) setMine(json.tickets);
+      } catch { /* list is optional */ }
+    })();
+  }, [session?.access_token, sent]);
+  async function submit(e) {
+    e.preventDefault(); setError(''); setBusy(true);
+    try {
+      const res = await fetch('/api/support/tickets', { method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(await authHeaders(session)) },
+        body: JSON.stringify({ email, subject, message, order_id: orderId || undefined }) });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Could not send your ticket.');
+      setSent(json.ticket); setSubject(''); setMessage('');
+    } catch (err) { setError(err.message); }
+    setBusy(false);
+  }
+  return (
+    <div className="status-page">
+      <SiteNav user={user} supabase={supabase} current="support" />
+      <main className="status-card auth-card support-card">
+        <h1>Contact support</h1>
+        <p className="muted">Problem with your headshots, payment, or download? File a ticket and we'll reply to your email.</p>
+        {sent ? (
+          <>
+            <div className="green-banner" role="status">✓ <strong>Ticket sent</strong>
+              <span>Reference {sent.id.slice(0, 8)}… — we'll reply to {email}.</span></div>
+            <div className="status-actions">
+              <a className="btn btn-primary btn-lg" href="/">← Back to home</a>
+              {user && <a className="btn btn-ghost btn-lg" href="/my">My creations</a>}
+              <button className="btn btn-ghost btn-lg" onClick={() => setSent(null)}>Send another</button>
+            </div>
+          </>
+        ) : (
+          <form className="auth-form" onSubmit={submit}>
+            <label>Email<input type="email" required autoComplete="email" value={email} disabled={!!user}
+              onChange={(e) => setEmail(e.target.value)} placeholder="you@example.com" /></label>
+            <label>Subject<input type="text" required maxLength={120} value={subject}
+              onChange={(e) => setSubject(e.target.value)} placeholder="e.g. My headshots don't look like me" /></label>
+            <label>Order ID <span className="muted">(optional)</span><input type="text" maxLength={64} value={orderId}
+              onChange={(e) => setOrderId(e.target.value)} placeholder="From your order link, if you have one" /></label>
+            <label>Message<textarea required rows={6} maxLength={4000} value={message}
+              onChange={(e) => setMessage(e.target.value)} placeholder="What happened? What did you expect?" /></label>
+            {error && <p className="error">{error}</p>}
+            <button className="btn btn-primary btn-lg btn-block" disabled={busy} aria-busy={busy}>
+              {busy && <span className="btn-spinner" aria-hidden="true" />}
+              <span>{busy ? 'Sending…' : 'Send support ticket'}</span>
+            </button>
+          </form>
+        )}
+        {user && mine?.length > 0 && (
+          <>
+            <h2 className="admin-h2">Your tickets</h2>
+            {mine.map((t) => (
+              <section key={t.id} className="creation-card ticket-card">
+                <p><span className={`badge ${t.status === 'open' ? 'badge-generating' : 'badge-ready'}`}>{t.status}</span>{' '}
+                  <strong>{t.subject}</strong><br />
+                  <span className="muted">{new Date(t.created_at).toLocaleString()}</span></p>
+                <p className="ticket-message">{t.message}</p>
+              </section>
+            ))}
           </>
         )}
       </main>
