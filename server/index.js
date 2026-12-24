@@ -49,6 +49,8 @@ const demoLogs = []; // generation events in demo mode (no Supabase)
 const demoTickets = []; // support tickets fallback (no Supabase / table not created yet)
 // Admin is enforced server-side only; the frontend merely shows/hides links.
 const ADMIN_EMAIL = 'alparslanyigitcan@gmail.com';
+// Bump when Privacy/Terms change materially; acceptance is recorded per order.
+export const LEGAL_VERSION = '2026-12-24';
 
 const STATUSES = ['created', 'uploaded', 'checkout_started', 'paid', 'queued_for_generation', 'generating', 'ready', 'failed'];
 const ALLOWED = {
@@ -167,6 +169,11 @@ function hydrateOrder(row) {
     generation_provider: meta.generation_provider || null,
     modal_job_id: meta.modal_job_id || null,
     kaggle_kernel: meta.kaggle_kernel || null,
+    legal_accepted_at: meta.legal_accepted_at || null,
+    legal_version: meta.legal_version || null,
+    selfies_deleted_at: meta.selfies_deleted_at || null,
+    refund_status: meta.refund_status || null,
+    refund_requested_at: meta.refund_requested_at || null,
     status: meta.app_status || row.status };
 }
 function toDbOrder(order) {
@@ -177,6 +184,7 @@ function toDbOrder(order) {
   delete payload.kaggle_kernel;
   delete payload.presentation; // metadata only; live table has no such column
   delete payload.generation_mode; // metadata only
+  delete payload.legal_accepted_at; delete payload.legal_version; delete payload.selfies_deleted_at; delete payload.refund_status; delete payload.refund_requested_at;
   payload.metadata = { ...(order.metadata || {}),
     style: order.style, background: order.background, outfit: order.outfit,
     ...(order.presentation ? { presentation: order.presentation } : {}),
@@ -185,6 +193,11 @@ function toDbOrder(order) {
     ...(order.generation_provider ? { generation_provider: order.generation_provider } : {}),
     ...(order.modal_job_id ? { modal_job_id: order.modal_job_id } : {}),
     ...(order.kaggle_kernel ? { kaggle_kernel: order.kaggle_kernel } : {}),
+    ...(order.legal_accepted_at ? { legal_accepted_at: order.legal_accepted_at } : {}),
+    ...(order.legal_version ? { legal_version: order.legal_version } : {}),
+    ...(order.selfies_deleted_at ? { selfies_deleted_at: order.selfies_deleted_at } : {}),
+    ...(order.refund_status ? { refund_status: order.refund_status } : {}),
+    ...(order.refund_requested_at ? { refund_requested_at: order.refund_requested_at } : {}),
     app_status: order.status };
   // Normalize any legacy bare marker to a per-order unique value.
   if (['admin', 'demo', 'promo'].includes(payload.stripe_session_id)) {
@@ -236,6 +249,33 @@ async function updateOrder(id, patch) {
   const order = await getOrder(id);
   if (!order) return null;
   return saveOrder({ ...order, ...patch, updated_at: new Date().toISOString() });
+}
+
+// Privacy promise, enforced in code: uploaded selfies are deleted from
+// storage (and uploads rows removed) as soon as generation finishes or
+// fails. Generated headshots stay in the user's account until they delete
+// the creation. Best-effort but logged; never throws into the order flow.
+async function deleteSelfies(orderId) {
+  try {
+    let removed = 0;
+    if (supabase) {
+      const { data: files } = await supabase.storage.from('selfies').list(orderId);
+      const paths = (files || []).map((f) => `${orderId}/${f.name}`);
+      if (paths.length) {
+        const { error } = await supabase.storage.from('selfies').remove(paths);
+        if (error) throw error;
+        removed = paths.length;
+      }
+      await supabase.from('uploads').delete().eq('order_id', orderId);
+    }
+    await updateOrder(orderId, { upload_paths: [], selfies_deleted_at: new Date().toISOString() });
+    await logEvent(orderId, 'selfies_deleted', `${removed} selfie file(s) deleted after generation`);
+    return removed;
+  } catch (e) {
+    console.error('[privacy] selfie deletion failed', orderId, e.message);
+    await logEvent(orderId, 'selfies_delete_failed', e.message).catch(() => {});
+    return 0;
+  }
 }
 
 // ---------- AI generation: Cloudflare Workers AI FLUX.2 [klein] ----------
@@ -331,15 +371,18 @@ async function triggerCloudflareGeneration(order) {
   if (!resultPaths.length) {
     await logEvent(order.id, 'generation_failed', errors[0] || 'no results');
     // Quota/failure: no paid fallback. Failed status exposes the retry button.
-    return updateOrder(order.id, { status: 'failed',
-      error: `Generation failed (free daily quota may be exhausted). Please retry later. ${errors[0] || ''}`.slice(0,500) });
+    const failed = await updateOrder(order.id, { status: 'failed',
+      error: `Generation failed. Your selfies were deleted for privacy — please create a new order and re-upload, or contact support for a refund. ${errors[0] || ''}`.slice(0,500) });
+    await deleteSelfies(order.id);
+    return getOrder(order.id) || failed;
   }
   await logEvent(order.id, errors.length ? 'generation_partial' : 'generation_succeeded',
     `${resultPaths.length}/${PACK_SIZE} headshots delivered`);
   const ready = await updateOrder(order.id, { status: 'ready', result_paths: resultPaths,
     error: errors.length ? `${errors.length} of ${PACK_SIZE} generations failed; delivered ${resultPaths.length}.` : null });
+  await deleteSelfies(order.id);
   await sendReadyEmail(ready);
-  return ready;
+  return getOrder(order.id) || ready;
 }
 
 // ---------- AI generation: Modal LoRA (preferred when configured) ----------
@@ -479,12 +522,26 @@ async function triggerGeneration(order) {
       console.error(`[${name}] submit failed, falling back:`, e.message);
       await logEvent(order.id, `${name}_submit_failed`, `${e.message} — falling back`);
       if (!cloudflareReady && name === attempts[attempts.length - 1][0]) {
-        return updateOrder(order.id, { status: 'failed',
-          error: `Generation could not start. Please retry later. ${e.message}`.slice(0, 500) });
+        const failed = await updateOrder(order.id, { status: 'failed',
+          error: `Generation could not start. Your selfies were deleted for privacy — please create a new order and re-upload, or contact support for a refund. ${e.message}`.slice(0, 500) });
+        await deleteSelfies(order.id);
+        return getOrder(order.id) || failed;
       }
     }
   }
-  return triggerCloudflareGeneration(order);
+  try { return await triggerCloudflareGeneration(order); }
+  catch (e) {
+    // Queued (no provider) is not a failure: keep selfies until a provider
+    // runs. Anything else terminal: fail + delete selfies.
+    const current = await getOrder(order.id).catch(() => null);
+    if (current?.status === 'queued_for_generation') return current;
+    console.error('[generation] terminal failure', e.message);
+    await logEvent(order.id, 'generation_failed', e.message);
+    const failed = await updateOrder(order.id, { status: 'failed',
+      error: `Generation failed. Your selfies were deleted for privacy — please create a new order and re-upload, or contact support for a refund. ${e.message}`.slice(0, 500) });
+    await deleteSelfies(order.id);
+    return getOrder(order.id) || failed;
+  }
 }
 
 // Modal result callback. Large JSON body (base64 images), so this route gets
@@ -508,7 +565,8 @@ async function handleGenerationCallback(provider, req, res) {
     if (status !== 'ready' || !Array.isArray(images_b64) || !images_b64.length) {
       await logEvent(order_id, 'generation_failed', `${provider}: ${error || 'no images returned'}`);
       await updateOrder(order_id, { status: 'failed',
-        error: `Generation failed. Please retry later. ${error || ''}`.slice(0, 500) });
+        error: `Generation failed. Your selfies were deleted for privacy — please create a new order and re-upload, or contact support for a refund. ${error || ''}`.slice(0, 500) });
+      await deleteSelfies(order_id);
       return res.json({ ok: true });
     }
     if (!supabase) return res.status(503).json({ error: 'Supabase not configured.' });
@@ -526,6 +584,7 @@ async function handleGenerationCallback(provider, req, res) {
       `${provider} mode=${normalizeGenerationMode(order.generation_mode)}: ${resultPaths.length}/${PACK_SIZE} headshots delivered`);
     const ready = await updateOrder(order_id, { status: 'ready',
       result_paths: resultPaths, error: null, generation_provider: provider });
+    await deleteSelfies(order_id);
     await sendReadyEmail(ready);
     res.json({ ok: true, delivered: resultPaths.length });
   } catch (e) {
@@ -602,7 +661,7 @@ app.get('/api/health', (req, res) => {
 });
 
 app.post('/api/orders', rateLimit(10, 60_000), requireAuth, async (req, res) => {
-  const { style = 'corporate', background = 'studio gray', outfit = 'business suit', presentation, generation_mode = 'lora', generationMode } = req.body || {};
+  const { style = 'corporate', background = 'studio gray', outfit = 'business suit', presentation, generation_mode = 'lora', generationMode, legal_accepted, legal_version } = req.body || {};
   const mode = generationMode || generation_mode;
   // Logged-in orders are linked to the account and use the account email.
   const email = req.user.email; // account email only; no email field in UI
@@ -614,6 +673,9 @@ app.post('/api/orders', rateLimit(10, 60_000), requireAuth, async (req, res) => 
   }
   if (!ALLOWED.presentation.includes(presentation)) {
     return res.status(400).json({ error: 'Please select how you present: man, woman, or non-binary.' });
+  }
+  if (legal_accepted !== true) {
+    return res.status(400).json({ error: 'Please agree to the Terms of Service and Privacy Policy before generating.' });
   }
   if (!ALLOWED.generation_mode.includes(mode)) {
     return res.status(400).json({ error: 'Please choose a generation mode: LoRA training or Face + Head tower.' });
@@ -627,6 +689,8 @@ app.post('/api/orders', rateLimit(10, 60_000), requireAuth, async (req, res) => 
     outfit,
     presentation,
     generation_mode: mode,
+    legal_accepted_at: new Date().toISOString(),
+    legal_version: String(legal_version || LEGAL_VERSION).slice(0, 32),
     status: 'created',
     amount_cents: PRICE_CENTS,
     created_at: new Date().toISOString(),
@@ -754,6 +818,7 @@ app.post('/api/orders/:id/retry', rateLimit(3, 60_000), async (req, res) => {
   const order = await getOrder(req.params.id);
   if (!order) return res.status(404).json({ error: 'Order not found.' });
   if (order.status !== 'failed' || !order.stripe_session_id) return res.status(409).json({ error: 'Only a failed paid order can be retried.' });
+  if (!order.upload_paths?.length) return res.status(409).json({ error: 'Your selfies were deleted after generation for privacy, so this order cannot be retried. Please create a new order and re-upload, or contact support for a refund.' });
   await logEvent(order.id, 'retry_requested', 'Customer retried failed generation');
   try { const o = await triggerGeneration({ ...order, status: 'paid', result_paths: [] }); res.json({ status: o.status }); }
   catch(e){ console.error('[retry]',e); res.status(500).json({ error: 'Retry failed. Please contact support.' }); }
@@ -784,6 +849,7 @@ app.get('/api/orders/:id', rateLimit(120, 60_000), async (req, res) => {
       background: order.background,
       outfit: order.outfit,
       presentation: order.presentation || null, generation_mode: normalizeGenerationMode(order.generation_mode),
+      selfies_deleted: Boolean(order.selfies_deleted_at),
       status: order.status,
       amount_cents: order.amount_cents,
       created_at: order.created_at,
@@ -819,7 +885,7 @@ app.get('/api/my/orders', rateLimit(60, 60_000), requireAuth, async (req, res) =
       }
       out.push({ id: o.id, email: o.email, status: o.status, style: o.style,
         background: o.background, outfit: o.outfit, presentation: o.presentation || null, generation_mode: normalizeGenerationMode(o.generation_mode), amount_cents: o.amount_cents,
-        uploads: o.upload_paths?.length || 0, results,
+        uploads: o.upload_paths?.length || 0, selfies_deleted: Boolean(o.selfies_deleted_at), results,
         created_at: o.created_at, updated_at: o.updated_at });
     }
     res.json({ orders: out });
@@ -829,6 +895,80 @@ app.get('/api/my/orders', rateLimit(60, 60_000), requireAuth, async (req, res) =
   }
 });
 
+
+// Failure policy: selfies are deleted, so a failed order cannot be
+// replayed/regenerated. User options: support ticket or refund request;
+// a new attempt means a new order with re-uploaded selfies.
+app.post('/api/orders/:id/refund-request', rateLimit(5, 60_000), optionalAuth, async (req, res) => {
+  const order = await getOrder(req.params.id);
+  if (!order) return res.status(404).json({ error: 'Order not found.' });
+  if (order.status !== 'failed') return res.status(409).json({ error: 'Refunds can be requested when generation fails. For anything else, please file a support ticket.' });
+  await updateOrder(order.id, { refund_status: 'requested', refund_requested_at: new Date().toISOString() });
+  await logEvent(order.id, 'refund_requested', `Refund requested for failed generation (${maskEmail(order.email)})`);
+  try {
+    await storeTicket({ id: crypto.randomUUID(), email: order.email, user_id: req.user?.id || order.user_id || null,
+      subject: 'Refund request — generation failed', order_id: order.id,
+      message: 'Generation failed and my selfies were deleted, so it cannot be replayed. I request a refund to my original payment method.', status: 'open', created_at: new Date().toISOString() });
+  } catch (e) { console.error('[refund] ticket store failed', e.message); }
+  res.json({ ok: true, refund_status: 'requested', message: 'Refund requested. We will refund to your original payment method if you paid; admin/free orders have no charge to refund.' });
+});
+
+// Admin refund action: real Stripe refund when configured and the order has
+// a Stripe Checkout session; otherwise records the decision as a placeholder.
+app.post('/api/admin/orders/:id/refund', rateLimit(20, 60_000), requireAdmin, async (req, res) => {
+  const order = await getOrder(req.params.id);
+  if (!order) return res.status(404).json({ error: 'Order not found.' });
+  const sid = order.stripe_session_id || '';
+  if (stripe && sid.startsWith('cs_')) {
+    try {
+      const session = await stripe.checkout.sessions.retrieve(sid);
+      if (!session.payment_intent) return res.status(409).json({ error: 'No payment found for this order.' });
+      const refund = await stripe.refunds.create({ payment_intent: session.payment_intent });
+      await updateOrder(order.id, { refund_status: `refunded:${refund.id}` });
+      await logEvent(order.id, 'refund_issued', `Stripe refund ${refund.id}`);
+      return res.json({ ok: true, refund_status: 'refunded', refund_id: refund.id });
+    } catch (e) {
+      console.error('[admin/refund]', e.message);
+      return res.status(502).json({ error: `Stripe refund failed: ${e.message}`.slice(0, 300) });
+    }
+  }
+  await updateOrder(order.id, { refund_status: 'approved_manual' });
+  await logEvent(order.id, 'refund_approved_manual', 'No Stripe payment on this order (admin/demo/unconfigured); refund marked approved for manual handling');
+  res.json({ ok: true, refund_status: 'approved_manual', message: 'No Stripe payment found (admin/free/demo or Stripe unconfigured). Marked approved for manual handling.' });
+});
+
+// Delete a creation: results + any remaining selfies + order row.
+// Active generations are blocked so a late callback cannot resurrect it.
+app.delete('/api/my/orders/:id', rateLimit(20, 60_000), requireAuth, async (req, res) => {
+  try {
+    const order = await getOrder(req.params.id);
+    if (!order) return res.status(404).json({ error: 'Creation not found.' });
+    const owns = order.user_id === req.user.id || (order.email || '').toLowerCase() === (req.user.email || '').toLowerCase();
+    if (!owns) return res.status(404).json({ error: 'Creation not found.' });
+    if (['paid', 'queued_for_generation', 'generating'].includes(order.status)) {
+      return res.status(409).json({ error: 'This creation is still generating. Delete it once it finishes or fails.' });
+    }
+    if (supabase) {
+      const { data: rfiles } = await supabase.storage.from('results').list(order.id);
+      const rpaths = [...new Set([...(order.result_paths || []), ...(rfiles || []).map((f) => `${order.id}/${f.name}`)])];
+      if (rpaths.length) await supabase.storage.from('results').remove(rpaths);
+      const { data: sfiles } = await supabase.storage.from('selfies').list(order.id);
+      const spaths = (sfiles || []).map((f) => `${order.id}/${f.name}`);
+      if (spaths.length) await supabase.storage.from('selfies').remove(spaths);
+      await supabase.from('results').delete().eq('order_id', order.id);
+      await supabase.from('uploads').delete().eq('order_id', order.id);
+      const { error } = await supabase.from('orders').delete().eq('id', order.id);
+      if (error) throw error;
+    } else {
+      demoOrders.delete(order.id);
+    }
+    await logEvent(null, 'creation_deleted', `order ${order.id} deleted by owner`).catch(() => {});
+    res.json({ ok: true, deleted: order.id });
+  } catch (err) {
+    console.error('[my/orders/delete]', err.code || '', err.message);
+    res.status(500).json({ error: 'Could not delete this creation. Please try again or contact support.' });
+  }
+});
 
 // ---------- Support tickets ----------
 // Primary store: public.support_tickets (see supabase/schema.sql). Until that
@@ -844,7 +984,7 @@ async function storeTicket(t) {
     .select('id,status,created_at').single();
   if (!error) { Object.assign(t, data); return 'support_tickets'; }
   if (!isMissingTable(error)) throw error;
-  const detail = JSON.stringify({ id: t.id, email: t.email, subject: t.subject,
+  const detail = JSON.stringify({ id: t.id, email: t.email, user_id: t.user_id, subject: t.subject,
     order_id: t.order_id, message: t.message }).slice(0, 4000);
   const log = await supabase.from('generation_logs')
     .insert({ order_id: null, event: 'support_ticket', detail });
@@ -852,30 +992,45 @@ async function storeTicket(t) {
   return 'fallback_log';
 }
 async function listTickets() {
-  if (!supabase) return demoTickets;
+  if (!supabase) return demoTickets.map(t=>({ replies: [], ...t }));
   const { data, error } = await supabase.from('support_tickets')
     .select('*').order('created_at', { ascending: false }).limit(200);
-  if (!error) return data || [];
-  if (!isMissingTable(error)) throw error;
   const logs = await supabase.from('generation_logs').select('*')
-    .in('event', ['support_ticket', 'support_ticket_status'])
-    .order('created_at', { ascending: false }).limit(400);
-  if (logs.error) return demoTickets;
+    .in('event', ['support_ticket', 'support_ticket_status', 'support_ticket_reply'])
+    .order('created_at', { ascending: false }).limit(800);
   const byId = new Map();
-  for (const row of [...(logs.data || [])].reverse()) {
+  if (!error) for (const t of data || []) byId.set(t.id, { replies: [], ...t, replies: Array.isArray(t.replies) ? t.replies : [] });
+  else if (!isMissingTable(error)) throw error;
+  if (!logs.error) for (const row of [...(logs.data || [])].reverse()) {
     try {
       const d = JSON.parse(row.detail || '{}');
-      if (row.event === 'support_ticket' && d.id) {
-        byId.set(d.id, { id: d.id, email: d.email, subject: d.subject, message: d.message,
-          order_id: d.order_id || null, status: 'open', created_at: row.created_at });
+      if (row.event === 'support_ticket' && d.id && !byId.has(d.id)) {
+        byId.set(d.id, { id: d.id, email: d.email, user_id: d.user_id || null, subject: d.subject, message: d.message,
+          order_id: d.order_id || null, status: 'open', replies: [], created_at: row.created_at });
       } else if (row.event === 'support_ticket_status' && byId.has(d.id)) {
         byId.get(d.id).status = d.status;
+      } else if (row.event === 'support_ticket_reply' && byId.has(d.id) && d.reply?.message) {
+        const t = byId.get(d.id); t.replies = t.replies || [];
+        if (!t.replies.some(r=>r.id===d.reply.id)) t.replies.push(d.reply);
       }
     } catch { /* ignore malformed log rows */ }
   }
   const stored = [...byId.values()].sort((a,b)=>String(b.created_at).localeCompare(String(a.created_at)));
   const seen = new Set(stored.map(t=>t.id));
-  return [...demoTickets.filter(t=>!seen.has(t.id)), ...stored];
+  return [...demoTickets.filter(t=>!seen.has(t.id)).map(t=>({ replies: [], ...t })), ...stored];
+}
+async function addTicketReply(ticketId, reply) {
+  const local = demoTickets.find(t=>t.id===ticketId);
+  if (local) { local.replies = local.replies || []; local.replies.push(reply); if (reply.from==='user') local.status='open'; }
+  if (!supabase) return 'memory';
+  const log = await supabase.from('generation_logs').insert({ order_id: null,
+    event: 'support_ticket_reply', detail: JSON.stringify({ id: ticketId, reply }).slice(0,4000) });
+  if (log.error) throw log.error;
+  if (reply.from==='user') { // reopen on user reply, best effort both stores
+    await supabase.from('support_tickets').update({ status:'open', updated_at:new Date().toISOString() }).eq('id',ticketId);
+    await supabase.from('generation_logs').insert({ order_id:null, event:'support_ticket_status', detail:JSON.stringify({id:ticketId,status:'open'}) });
+  }
+  return 'fallback_log';
 }
 app.post('/api/support/tickets', rateLimit(5, 600_000), optionalAuth, async (req, res) => {
   const email = (req.user?.email || String(req.body?.email || '')).trim().toLowerCase();
@@ -925,6 +1080,30 @@ app.patch('/api/admin/tickets/:id', rateLimit(30, 60_000), requireAdmin, async (
   } catch (err) { console.error('[admin/tickets] patch', err.message); res.status(500).json({ error: 'Could not update ticket.' }); }
 });
 
+app.post('/api/admin/tickets/:id/reply', rateLimit(30, 60_000), requireAdmin, async (req, res) => {
+  const message = String(req.body?.message || '').trim().slice(0, 4000);
+  if (message.length < 1) return res.status(400).json({ error: 'Reply cannot be empty.' });
+  try {
+    const all = await listTickets();
+    if (!all.some(t=>t.id===req.params.id)) return res.status(404).json({ error: 'Ticket not found.' });
+    const reply = { id: crypto.randomUUID(), from: 'admin', email: ADMIN_EMAIL, message, created_at: new Date().toISOString() };
+    await addTicketReply(req.params.id, reply);
+    res.status(201).json({ ok: true, reply });
+  } catch (err) { console.error('[admin/tickets] reply', err.message); res.status(500).json({ error: 'Could not send reply.' }); }
+});
+app.post('/api/support/tickets/:id/reply', rateLimit(20, 60_000), requireAuth, async (req, res) => {
+  const message = String(req.body?.message || '').trim().slice(0, 4000);
+  if (message.length < 1) return res.status(400).json({ error: 'Reply cannot be empty.' });
+  try {
+    const all = await listTickets();
+    const ticket = all.find(t=>t.id===req.params.id && (t.user_id===req.user.id || t.email===req.user.email));
+    if (!ticket) return res.status(404).json({ error: 'Ticket not found.' });
+    const reply = { id: crypto.randomUUID(), from: 'user', email: req.user.email, message, created_at: new Date().toISOString() };
+    await addTicketReply(req.params.id, reply);
+    res.status(201).json({ ok: true, reply, status: 'open' });
+  } catch (err) { console.error('[support] reply', err.message); res.status(500).json({ error: 'Could not send reply.' }); }
+});
+
 // ---------- Admin logs (admin email only, enforced above) ----------
 app.get('/api/admin/logs', rateLimit(30, 60_000), requireAdmin, async (req, res) => {
   try {
@@ -949,7 +1128,7 @@ app.get('/api/admin/logs', rateLimit(30, 60_000), requireAdmin, async (req, res)
         amount_cents: o.amount_cents,
         admin: o.checkout_kind === 'admin' || isAdminMarker(o.stripe_session_id),
         paid: ['paid','generating','ready','queued_for_generation'].includes(o.status) && Boolean(o.stripe_session_id),
-        uploads: o.upload_paths?.length || 0, results: o.result_paths?.length || 0,
+        uploads: o.upload_paths?.length || 0, results: o.result_paths?.length || 0, refund_status: o.refund_status || null, selfies_deleted: Boolean(o.selfies_deleted_at), legal_version: o.legal_version || null,
         error: o.error || null, created_at: o.created_at, updated_at: o.updated_at,
       })),
       events: events.map((e) => ({ id: e.id || null, order_id: e.order_id, event: e.event,

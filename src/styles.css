@@ -418,3 +418,17 @@ input:disabled { opacity: .65; }
 /* Language selector (i18n) */
 .lang-select { height:44px; padding:0 .6rem; border-radius:999px; font-weight:700; font-size:.9rem; cursor:pointer; flex:none; }
 @media (max-width:640px){ .lang-select{ height:40px; flex:1; } }
+
+.legal-check { display:flex; gap:.6rem; align-items:flex-start; text-align:left; margin:1rem 0; cursor:pointer; }
+.legal-check input { margin-top:.25rem; width:1.1rem; height:1.1rem; flex:none; }
+.legal-body { text-align:left; }
+.legal-body h2 { margin:1.4rem 0 .4rem; font-size:1.05rem; }
+.legal-body p, .legal-body li { line-height:1.55; }
+.ticket-head{width:100%;display:flex;justify-content:space-between;gap:12px;text-align:left;background:none;border:0;color:inherit;cursor:pointer;padding:4px 0;font:inherit}
+.ticket-toggle{white-space:nowrap;color:var(--accent,#38bdf8);font-size:.85em}
+.ticket-thread{display:grid;gap:10px;margin-top:12px}
+.ticket-bubble{border:1px solid var(--border,rgba(255,255,255,.14));border-radius:12px;padding:10px 14px}
+.ticket-bubble-admin{border-color:rgba(56,189,248,.55);background:rgba(56,189,248,.08)}
+.ticket-reply-form{display:grid;gap:10px}
+.ticket-reply-form textarea{width:100%;box-sizing:border-box}
+.ticket-actions{display:flex;gap:10px;flex-wrap:wrap}

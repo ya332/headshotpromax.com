@@ -143,6 +143,7 @@ export default function App() {
   const [outfit, setOutfit] = useState(OUTFITS[0]);
   const [presentation, setPresentation] = useState(''); // required, no default assumption
   const [generationMode, setGenerationMode] = useState('lora');
+  const [legalAccepted, setLegalAccepted] = useState(false);
   const { session, user, supabase } = useAuth();
   const [phase, setPhase] = useState(''); // '' | 'creating' | 'uploading' | 'checkout'
   const [uploadPct, setUploadPct] = useState(0);
@@ -193,13 +194,14 @@ export default function App() {
     setError('');
     if (files.length < 3) return setError(t('errMin'));
     if (!presentation) return setError(t('errPresent'));
+    if (!legalAccepted) return setError(t('errLegal'));
     if (!user) { await saveDraft({ files, style, background, outfit, presentation, generationMode }); window.location.href = '/login?next=/#start'; return; }
     setPhase('creating');
     try {
       const orderRes = await fetch('/api/orders', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...(await authHeaders(session)) },
-        body: JSON.stringify({ style, background, outfit, presentation, generation_mode: generationMode }),
+        body: JSON.stringify({ style, background, outfit, presentation, generation_mode: generationMode, legal_accepted: true, legal_version: '2026-12-24' }),
       });
       const { order, error: orderError } = await orderRes.json();
       if (!orderRes.ok) throw new Error(orderError || 'Could not create order.');
@@ -258,6 +260,7 @@ export default function App() {
             <li>{t('check1')}</li>
             <li>{t('check2')}</li>
             <li>{t('check3')}</li>
+            <li>✓ {t('privacyNote')}</li>
           </ul>
           <div className="hero-ctas">
             <a className="btn btn-primary btn-lg" href="#start">{t('startNow')}</a>
@@ -363,6 +366,10 @@ export default function App() {
 
           {draftRestored && files.length > 0 && <p className="notice-note" role="status">{t('restored',{n:files.length})}</p>}
           {!user && <p className="notice-note">{t('loginNote')}{files.length > 0 ? t('loginNotePhotos') : ''} <a className="link" href="/login?next=/#start" onClick={() => saveDraft({ files, style, background, outfit, presentation, generationMode })}>{t('login')}</a> · <a className="link" href="/login?mode=signup&next=/#start" onClick={() => saveDraft({ files, style, background, outfit, presentation, generationMode })}>{t('createAccount')}</a></p>}
+          <label className="legal-check">
+            <input type="checkbox" checked={legalAccepted} disabled={busy} onChange={(e) => setLegalAccepted(e.target.checked)} />
+            <span>{t('agreePre')}<a className="link" href="/terms" target="_blank" rel="noreferrer">{t('agreeTerms')}</a>{t('agreeMid')}<a className="link" href="/privacy" target="_blank" rel="noreferrer">{t('agreePrivacy')}</a>{t('agreePost')}</span>
+          </label>
           {error && <p className="error">{error}</p>}
           <button className="btn btn-primary btn-lg btn-block" disabled={busy} aria-busy={busy} onClick={startCheckout}>
             {busy && <span className="btn-spinner" aria-hidden="true" />}
@@ -424,6 +431,7 @@ function OrderStatus({ orderId, onReset }) {
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
   const [imgsLoaded, setImgsLoaded] = useState(0);
+  const [refundMsg, setRefundMsg] = useState('');
 
   useEffect(() => {
     let stop = false;
@@ -459,7 +467,20 @@ function OrderStatus({ orderId, onReset }) {
             <p className="status-line">{{ready:t('statusReady'),failed:t('statusFailed'),generating:t('statusGenerating')}[status] || STATUS_COPY[status] || status}</p>
             <p className="muted">Order for {data.order.email} · {data.order.style} · {data.order.background} · {data.order.outfit}{data.order.presentation ? ` · ${data.order.presentation}` : ''}{data.order.generation_mode ? ` · ${data.order.generation_mode === 'face_tower' ? 'Face + Head tower' : 'LoRA training'}` : ''}</p>
             {['generating', 'paid', 'queued_for_generation'].includes(status) && <><Loading label={t('generating')} /><div className="green-banner" role="status"><strong>{t('closeBrowser')}</strong><span>{t('closeBrowserNote')}</span></div></>}
-            {status === 'failed' && <div className="status-actions"><button className="btn btn-primary btn-lg" onClick={async()=>{await fetch(`/api/orders/${orderId}/retry`,{method:'POST'});window.location.reload();}}>{t('retry')}</button><a className="btn btn-ghost btn-lg" href={`/support?order=${orderId}`}>{t('fileTicket')}</a></div>}
+            {status === 'failed' && <>
+              <p className="notice-note" role="status">{t('failedPolicy')}</p>
+              {refundMsg && <p className="notice-note" role="status">{refundMsg}</p>}
+              <div className="status-actions">
+                <a className="btn btn-primary btn-lg" href={`/support?order=${orderId}`}>{t('createTicket')}</a>
+                <button className="btn btn-ghost btn-lg" onClick={async () => {
+                  const r = await fetch(`/api/orders/${orderId}/refund-request`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+                  const j = await r.json().catch(() => ({}));
+                  setRefundMsg(r.ok ? t('refundRequested') : (j.error || t('fileTicket')));
+                }}>{t('requestRefund')}</button>
+                <a className="btn btn-ghost btn-lg" href="/#start">{t('newOrder')}</a>
+                {!data.order.selfies_deleted && <button className="btn btn-ghost btn-lg" onClick={async()=>{await fetch(`/api/orders/${orderId}/retry`,{method:'POST'});window.location.reload();}}>{t('retry')}</button>}
+              </div>
+            </>}
             {data.results?.length > 0 && imgsLoaded < data.results.length && (
               <Loading compact label={t('loadingHeadshots')} progress={(imgsLoaded / data.results.length) * 100} />
             )}
@@ -490,14 +511,51 @@ function LegalPage({ kind }) {
   const { user, supabase } = useAuth();
   return (
     <div className="status-page"><SiteNav user={user} supabase={supabase} />
-    <main className="status-card">
+    <main className="status-card legal-body">
       <h1>{privacy ? t('privacyTitle') : t('termsTitle')}</h1>
+      <p className="muted">Effective / version: 2026-12-24. This page is provided in English; translations of key points in the app are for convenience and the English text controls. This is not legal advice.</p>
       {privacy ? <>
-        <p>We collect your email and the selfies you upload only to create and deliver your headshots. Photos are stored in a private bucket, sent to our AI generation provider (Cloudflare Workers AI) to produce your pack, and results are delivered through private, expiring links. Payment is processed by Stripe; we never see your card number.</p>
-        <p>We do not sell your photos or use them to train models. To request deletion of your photos and results, contact <a className="link" href="/support">support</a> with your order link. Keep that link private — anyone with it can view your gallery.</p>
+        <h2>1. Our promise</h2>
+        <p><strong>We don't sell your images. We don't store your selfies after generation.</strong> Selfies you upload are used only to generate your headshots and are deleted from our storage when generation finishes or fails. Generated headshots are kept in your account until you delete the creation (My creations → Delete creation) or ask us to delete them.</p>
+        <h2>2. What we collect</h2>
+        <p>Account email; selfies you upload (temporarily, see §3); your chosen style/background/outfit, presentation and generation mode; order, payment-status and support-ticket records; and basic technical logs needed to run and secure the service. Payment card data is processed by Stripe — we never see or store your card number.</p>
+        <h2>3. Selfie handling and deletion</h2>
+        <p>Selfies are stored in a private bucket only while your order is being processed, then deleted automatically when generation completes or fails. Any per-user model adapter (LoRA) created during generation is deleted in the generation environment and is not retained or reused for anyone else. Because selfies are deleted, a failed order cannot be replayed or regenerated — you would need to start a new order and re-upload, or request a refund. If you abandon an unpaid order, contact support to delete its uploads sooner.</p>
+        <h2>4. How we use data</h2>
+        <p>Only to create and deliver your headshots, operate your account, process payment, provide support/refunds, prevent abuse, and comply with law. We do not sell personal data or images, do not use your selfies to train general models, and do not use them for advertising.</p>
+        <h2>5. Processors</h2>
+        <p>We share the minimum necessary data with processors that run the service: Supabase (auth/database/private storage), Stripe (payments), our AI generation providers (for example Cloudflare Workers AI and GPU compute used to run generation), our hosting provider, and email delivery if used. Providers process data only to provide their service to us.</p>
+        <h2>6. Retention</h2>
+        <p>Selfies: until generation finishes or fails, then deleted. Generated headshots: until you delete the creation or your account data is deleted on request. Order/payment/support records: as long as needed for accounting, tax, fraud prevention and legal obligations. Logs: limited period for security and debugging.</p>
+        <h2>7. Your rights (GDPR / CCPA-CPRA and similar)</h2>
+        <p>Depending on where you live, you may have rights to access, correct, export, restrict or delete your personal data, object to certain processing, and not be discriminated against for exercising privacy rights. We do not sell or share personal data for cross-context behavioral advertising. To exercise rights, file a <a className="link" href="/support">support ticket</a>; we may verify your identity via your account email. You may also delete generated headshots yourself at any time in My creations.</p>
+        <h2>8. Security &amp; links</h2>
+        <p>Storage buckets are private and results are delivered through expiring signed links. Keep your order link private — anyone with it can view that gallery. No system is perfectly secure; tell us promptly via support if you suspect unauthorized access.</p>
+        <h2>9. Children</h2>
+        <p>The service is for adults 18+. Do not upload photos of minors.</p>
+        <h2>10. Changes &amp; contact</h2>
+        <p>We may update this policy; the version you accepted is recorded with your order. Material changes will be posted here with a new effective date. Contact: <a className="link" href="/support">support</a>.</p>
       </> : <>
-        <p>HeadshotProMax provides a pack of 8 AI-generated headshots for a one-time $20 payment. No subscription. AI results vary and may not be a perfect likeness; if generation fails entirely, contact <a className="link" href="/support">support</a> for a retry or refund.</p>
-        <p>Only upload photos of yourself, or photos you have permission to use. You receive a license to use your generated headshots for personal and professional purposes.</p>
+        <h2>1. Service</h2>
+        <p>HeadshotProMax generates a pack of 8 AI headshots from selfies you upload, for a one-time $20 payment unless a different price is shown at checkout. No subscription. Generation typically takes 15–30 minutes but is not guaranteed.</p>
+        <h2>2. Eligibility &amp; your uploads</h2>
+        <p>You must be 18 or older. Only upload photos of yourself, or photos you have documented permission to use, and you represent you have all rights needed for us and our processors to process them to provide the service. You keep ownership of your uploads; you grant us a limited license to process them solely to generate and deliver your headshots.</p>
+        <h2>3. Prohibited use</h2>
+        <p>No impersonation, deepfake misuse, fraud, harassment, non-consensual imagery, photos of minors, or unlawful, deceptive or rights-infringing use. We may refuse, cancel or delete orders and accounts that violate these Terms.</p>
+        <h2>4. AI output disclaimer</h2>
+        <p>Outputs are AI-generated and may not be a perfect likeness; pose, expression, outfit, background and identity can vary or drift. Review outputs before professional use. You are responsible for how you use them and for any disclosures required where you use them.</p>
+        <h2>5. Your headshots</h2>
+        <p>Subject to payment and these Terms, you may use your generated headshots for personal and professional purposes. Generated headshots stay in your account until you delete the creation. Selfies are deleted after generation finishes or fails, as described in the Privacy Policy.</p>
+        <h2>6. Failure, no replay, refunds</h2>
+        <p><strong>If generation fails, we cannot replay or regenerate that order because your selfies are deleted and not stored.</strong> Your options are: create a support ticket, request a refund, or start a new order and re-upload your selfies. If generation fails entirely and you paid, you may request a refund to your original payment method via the failed order page or support. Admin/free/demo orders have no charge to refund. Partial delivery (some headshots delivered) may be remedied by support credit or partial refund at our discretion. Refund timing depends on Stripe and your bank.</p>
+        <h2>7. Payment</h2>
+        <p>Payments are processed by Stripe. Prices are in USD and taxes may apply. Chargebacks for delivered orders may result in account suspension.</p>
+        <h2>8. Disclaimer &amp; liability limit</h2>
+        <p>The service is provided “as is” without warranties of likeness, fitness or uninterrupted availability, to the maximum extent permitted by law. To the maximum extent permitted by law, our total liability for any claim is limited to the amount you paid for the order giving rise to the claim, and we are not liable for indirect, incidental or consequential damages. Nothing limits liability that cannot be limited by law.</p>
+        <h2>9. Governing law &amp; disputes</h2>
+        <p>These Terms are governed by the laws of the State of Washington, USA, without regard to conflict-of-laws rules. Before filing a claim, contact <a className="link" href="/support">support</a> so we can try to resolve it. Any dispute not resolved informally will be resolved by binding arbitration in Washington on an individual basis, except either party may bring qualifying claims in small-claims court or seek injunctive relief; class actions are waived to the extent permitted by law. <em>Placeholder venue/arbitration terms — review with counsel before relying on them.</em></p>
+        <h2>10. Changes &amp; acceptance</h2>
+        <p>We may update these Terms; the version you accepted is recorded with your order. Continued use after changes take effect means you accept the updated Terms. If any provision is unenforceable, the rest remains in effect.</p>
       </>}
     </main></div>
   );
@@ -643,6 +701,14 @@ function MyCreationsPage() {
                 {ready ? t('viewHeadshots') : failed ? t('viewDetails') : t('viewStatus')}
               </a>
               {failed && <a className="btn btn-ghost" href={`/support?order=${o.id}`}>{t('getHelp')}</a>}
+              {!['paid','queued_for_generation','generating'].includes(o.status) && (
+                <button className="btn btn-ghost" onClick={async () => {
+                  if (!window.confirm(t('confirmDelete'))) return;
+                  const r = await fetch(`/api/my/orders/${o.id}`, { method: 'DELETE', headers: await authHeaders(session) });
+                  if (r.ok) setOrders((prev) => (prev || []).filter((x) => x.id !== o.id));
+                  else { const j = await r.json().catch(() => ({})); setError(j.error || 'Delete failed.'); }
+                }}>{t('deleteCreation')}</button>
+              )}
             </div>
           </article>
           );
@@ -714,7 +780,7 @@ function AdminPage() {
               ))}
               <h2 className="admin-h2">{t('orders')} ({data.orders.length})</h2>
               <div className="table-wrap"><table className="logs-table">
-                <thead><tr><th>Created</th><th>Email</th><th>Status</th><th>Look</th><th>Paid</th><th>Photos</th><th>Results</th><th>Error</th></tr></thead>
+                <thead><tr><th>Created</th><th>Email</th><th>Status</th><th>Look</th><th>Paid</th><th>Photos</th><th>Results</th><th>Refund</th><th>Error</th></tr></thead>
                 <tbody>
                   {data.orders.map((o) => (
                     <tr key={o.id}>
@@ -722,10 +788,19 @@ function AdminPage() {
                       <td><span className={`badge badge-${o.status}`}>{o.status}</span></td>
                       <td>{o.style} / {o.background} / {o.outfit}{o.presentation ? ` / ${o.presentation}` : ''}{o.generation_mode ? ` / ${o.generation_mode}` : ''}</td>
                       <td>{o.admin ? 'admin $0' : o.paid ? `$${(o.amount_cents/100).toFixed(2)}` : '—'}</td>
-                      <td>{o.uploads}</td><td>{o.results}</td><td className="cell-error">{o.error || ''}</td>
+                      <td>{o.uploads}</td><td>{o.results}</td>
+                      <td>{o.refund_status ? <span className="badge">{o.refund_status}</span> : null}{' '}
+                        <button className="btn btn-ghost" onClick={async () => {
+                          if (!window.confirm('Issue refund for this order?')) return;
+                          const r = await fetch(`/api/admin/orders/${o.id}/refund`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(await authHeaders(session)) }, body: '{}' });
+                          const j = await r.json().catch(() => ({}));
+                          window.alert(j.message || j.refund_status || j.error || 'Done');
+                          load();
+                        }}>Refund</button></td>
+                      <td className="cell-error">{o.error || ''}</td>
                     </tr>
                   ))}
-                  {!data.orders.length && <tr><td colSpan="8">{t('noOrders')}</td></tr>}
+                  {!data.orders.length && <tr><td colSpan="9">{t('noOrders')}</td></tr>}
                 </tbody>
               </table></div>
               <h2 className="admin-h2">{t('events')} ({data.events.length})</h2>
