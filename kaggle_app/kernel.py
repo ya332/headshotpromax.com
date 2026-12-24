@@ -68,28 +68,48 @@ def load_config():
 
 
 def ensure_deps():
-    """Kaggle python-gpu ships torch; diffusers/peft may be missing/old.
+    """Fast path: use Kaggle's preinstalled stack, pip only what's missing.
 
-    Kaggle also ships torchao 0.10.0, which peft rejects at import
-    ("only versions above 0.16.0 are supported"). torchao is not needed
-    for fp16 LoRA training, and upgrading it risks a torch mismatch, so
-    remove it before importing peft.
+    Kaggle kernels are ephemeral (fresh VM per order, nothing persists
+    except datasets), so any pip install repeats every run. Kaggle's
+    python-gpu image already ships torch/diffusers/transformers/peft/
+    accelerate, so normally this does zero installs.
+
+    One gotcha: Kaggle ships torchao 0.10.0, which peft rejects at
+    import ("only versions above 0.16.0 are supported"). torchao is
+    not needed for fp16 LoRA training and upgrading it is a heavy
+    download with torch-mismatch risk, so uninstall it (seconds, no
+    download) only when present and incompatible.
     """
-    subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y", "-q", "torchao"],
-                   check=False)
+    import importlib.metadata as md
+    import importlib.util
+
     try:
-        import diffusers, peft, accelerate, torch, transformers  # noqa: F401
-        print(f"[deps] torch={torch.__version__} diffusers={diffusers.__version__} "
-              f"peft={peft.__version__} transformers={transformers.__version__} "
-              f"accelerate={accelerate.__version__}", flush=True)
-        return
-    except Exception as e:
-        print(f"[deps] installing ({e})", flush=True)
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q",
-                           "diffusers==0.32.2", "peft==0.14.0", "accelerate==1.2.1",
-                           "transformers==4.47.1", "safetensors==0.4.5"])
-    subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y", "-q", "torchao"],
-                   check=False)
+        torchao_v = md.version("torchao")
+    except md.PackageNotFoundError:
+        torchao_v = None
+    if torchao_v and tuple(int(x) for x in torchao_v.split(".")[:2]) < (0, 16):
+        print(f"[deps] removing incompatible torchao {torchao_v}", flush=True)
+        subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y", "-q",
+                        "torchao"], check=False)
+
+    # Install only individually-missing packages, never the whole stack.
+    pinned = {"diffusers": "diffusers==0.32.2", "peft": "peft==0.14.0",
+              "accelerate": "accelerate==1.2.1",
+              "transformers": "transformers==4.47.1",
+              "safetensors": "safetensors==0.4.5"}
+    missing = [pkg for mod, pkg in pinned.items()
+               if importlib.util.find_spec(mod) is None]
+    if missing:
+        print(f"[deps] installing missing only: {missing}", flush=True)
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "-q",
+                               "--no-cache-dir", *missing])
+
+    import accelerate, diffusers, peft, torch, transformers  # noqa: F401
+    print(f"[deps] torch={torch.__version__} diffusers={diffusers.__version__} "
+          f"peft={peft.__version__} transformers={transformers.__version__} "
+          f"accelerate={accelerate.__version__} pip_installs={len(missing)}",
+          flush=True)
 
 
 def download_selfies(urls, dest_dir):
