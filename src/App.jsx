@@ -353,7 +353,7 @@ export default function App() {
                   className={`mode-card ${generationMode === m.id ? 'selected' : ''}`}
                   disabled={busy} onClick={() => setGenerationMode(m.id)}>
                   <span className="mode-badge">{t(m.badgeKey)}</span>
-                  <strong>{t(m.labelKey)}{generationMode === m.id ? ' ✓' : ''}</strong>
+                  <strong>{t(m.labelKey)}</strong>
                   <small>{t(m.descKey)}</small>
                 </button>
               ))}
@@ -361,11 +361,6 @@ export default function App() {
           </fieldset>
 
           <div className="options-grid">
-            <label>{t('style')}
-              <select value={style} disabled={busy} onChange={(e) => setStyle(e.target.value)}>
-                {STYLES.map((s) => <option key={s.id} value={s.id}>{s.id === 'linkedin' ? 'LinkedIn' : t(s.labelKey)}</option>)}
-              </select>
-            </label>
             <label>{t('background')}
               <select value={background} disabled={busy} onChange={(e) => setBackground(e.target.value)}>
                 {BACKGROUNDS.map((b) => <option key={b}>{b}</option>)}
@@ -389,7 +384,6 @@ export default function App() {
           {draftRestored && files.length > 0 && <p className="notice-note" role="status">{t('restored',{n:files.length})}</p>}
           {!user && <div className="options-grid"><label>{t('guestEmail')}<input type="email" required autoComplete="email" value={guestEmail} disabled={busy} onChange={(e) => setGuestEmail(e.target.value)} placeholder="you@example.com" /></label></div>}
           {!user && <p className="notice-note">{t('guestNote')} <a className="link" href="/login?next=/#start" onClick={() => saveDraft({ files, style, background, outfit, presentation, generationMode })}>{t('login')}</a></p>}
-          {false && <p className="notice-note">{t('loginNote')}{files.length > 0 ? t('loginNotePhotos') : ''} <a className="link" href="/login?next=/#start" onClick={() => saveDraft({ files, style, background, outfit, presentation, generationMode })}>{t('login')}</a> · <a className="link" href="/login?mode=signup&next=/#start" onClick={() => saveDraft({ files, style, background, outfit, presentation, generationMode })}>{t('createAccount')}</a></p>}
           <label className="legal-check">
             <input type="checkbox" checked={legalAccepted} disabled={busy} onChange={(e) => setLegalAccepted(e.target.checked)} />
             <span>{t('agreePre')}<a className="link" href="/terms" target="_blank" rel="noreferrer">{t('agreeTerms')}</a>{t('agreeMid')}<a className="link" href="/privacy" target="_blank" rel="noreferrer">{t('agreePrivacy')}</a>{t('agreePost')}</span>
@@ -399,9 +393,8 @@ export default function App() {
             {busy && <span className="btn-spinner" aria-hidden="true" />}
             <span role="status">{phase === 'creating' ? t('creating') : phase === 'uploading' ? t('uploading',{n:files.length}) : phase === 'checkout' ? t('checkout') : user ? t('continueCheckout') : t('guestGenerate')}</span>
           </button>
-          {busy && <Loading compact label={phase === 'creating' ? t('creatingOrder') : phase === 'uploading' ? t('uploading',{n:files.length}) : t('checkout')}
-            progress={phase === 'creating' ? 12 : phase === 'uploading' ? 15 + uploadPct * 0.7 : 92} />}
-          {busy && <div className="green-banner" role="alert"><strong>{t('dontClose')}</strong><span>{t('dontCloseNote')}</span></div>}
+          {busy && <Loading compact label="" progress={phase === 'creating' ? 12 : phase === 'uploading' ? 15 + uploadPct * 0.7 : 92} />}
+          {busy && <p className="muted center" role="alert">{t('dontClose')}</p>}
           <p className="muted center">{t('privacyNote')}</p>
         </div>
       </section>
@@ -604,7 +597,6 @@ function OrderStatus({ orderId, onReset }) {
               </div>
             )}
             <div className="status-actions">
-              <a className="btn btn-primary btn-lg" href="/">{t('backHome')}</a>
               <GetHelpButton orderId={orderId} topic={status === 'failed' ? 'generation_failed' : status === 'ready' ? 'not_like_me' : undefined} />
             </div>
           </>
@@ -715,10 +707,8 @@ function AuthPage() {
           {error && <p className="error">{error}</p>}
             {notice && <p className="notice-note">{notice}</p>}
             <button className="btn btn-primary btn-lg btn-block" disabled={busy} aria-busy={busy}>{busy && <span className="btn-spinner" aria-hidden="true" />}{busy ? t('working') : mode === 'signup' ? t('signup') : t('login')}</button>
-            {busy && <Loading compact label={mode === 'signup' ? t('creatingAccount') : t('loggingIn')} />}
           </form>
         )}
-        {user && <div className="status-actions"><a className="btn btn-primary btn-lg" href="/my">{t('my')}</a><a className="btn btn-ghost btn-lg" href="/">{t('backHome')}</a></div>}
         <p className="muted">
           {mode === 'signup'
             ? <>{t('alreadyAccount')} <a className="link" href={`/login${params.get('next') ? `?next=${encodeURIComponent(params.get('next'))}` : ''}`}>Log in</a></>
@@ -760,10 +750,6 @@ function MyCreationsPage() {
       <SiteNav user={user} supabase={supabase} current="my" />
       <main className="admin-card">
         <h1>{t('my')}</h1>
-        <div className="status-actions" style={{ justifyContent: 'flex-start' }}>
-          <a className="btn btn-ghost" href="/">{t('backHome')}</a>
-          <a className="btn btn-primary" href="/#start">{t('createNew')}</a>
-        </div>
         {adminView && <p className="admin-view-note">{t('adminAllOrders')}</p>}
         {authLoading && <Loading compact label={t('loading')} />}
         {!authLoading && authError && !user && <p className="notice-note">{t('loginUnavailable')}</p>}
@@ -774,7 +760,7 @@ function MyCreationsPage() {
         {user && error && <p className="error">{error}</p>}
         {user && !error && orders === null && (
           <div className="creations-loading">
-            <Loading label={t('loadingCreations')} />
+            <Loading compact label={t('loadingCreations')} />
             {[0, 1, 2].map((i) => (
               <div key={i} className="creation-card creation-skeleton" aria-hidden="true">
                 <div className="skeleton-thumb" />
@@ -938,7 +924,7 @@ function AdminPage() {
         {user && !error && (
           <>
             <p><button className="btn btn-primary" disabled={loading} onClick={load}>{loading ? t('refreshing') : t('refresh')}</button></p>
-            {loading && <Loading compact label={data ? t('refreshingLogs') : t('loadingLogs')} />}
+            {loading && !data && <Loading compact label={t('loadingLogs')} />}
             {data && <>
               <h2 className="admin-h2">{t('supportTickets')} ({tickets?.length ?? '…'})</h2>
               {tickets?.length === 0 && <p className="muted">{t('noTickets')}</p>}
@@ -1047,8 +1033,6 @@ function SupportPage() {
           <>
             <div className="green-banner" role="status"><strong>{t('ticketSent')}</strong><span>{t('ticketRef',{ref:sent.id.slice(0,8),email})}</span></div>
             <div className="status-actions">
-              <a className="btn btn-primary btn-lg" href="/">{t('backHome')}</a>
-              {user && <a className="btn btn-ghost btn-lg" href="/my">{t('my')}</a>}
               <button className="btn btn-ghost btn-lg" onClick={() => setSent(null)}>{t('sendAnother')}</button>
             </div>
           </>
@@ -1078,7 +1062,6 @@ function SupportPage() {
               {busy && <span className="btn-spinner" aria-hidden="true" />}
               <span>{busy ? t('sending') : t('sendTicket')}</span>
             </button>
-            {busy && <Loading compact label={t('sendingTicket')} />}
           </form>
         )}
         {user && mine === null && <Loading compact label={t('loadingTickets')} />}
@@ -1105,12 +1088,6 @@ function NotFoundPage() {
       <main className="status-card">
         <h1>{t('notFound')}</h1>
         <p className="status-line">{t('notFoundNote')}</p>
-        <div className="status-actions">
-          <a className="btn btn-primary btn-lg" href="/">{t('backHome')}</a>
-          {user
-            ? <a className="btn btn-ghost btn-lg" href="/my">{t('my')}</a>
-            : <a className="btn btn-ghost btn-lg" href="/login">{t('login')}</a>}
-        </div>
       </main>
     </div>
   );
