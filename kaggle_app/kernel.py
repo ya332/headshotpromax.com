@@ -68,16 +68,28 @@ def load_config():
 
 
 def ensure_deps():
-    """Kaggle python-gpu ships torch; diffusers/peft may be missing/old."""
+    """Kaggle python-gpu ships torch; diffusers/peft may be missing/old.
+
+    Kaggle also ships torchao 0.10.0, which peft rejects at import
+    ("only versions above 0.16.0 are supported"). torchao is not needed
+    for fp16 LoRA training, and upgrading it risks a torch mismatch, so
+    remove it before importing peft.
+    """
+    subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y", "-q", "torchao"],
+                   check=False)
     try:
-        import diffusers, peft, accelerate  # noqa: F401
-        print(f"[deps] diffusers={diffusers.__version__} peft={peft.__version__}", flush=True)
+        import diffusers, peft, accelerate, torch, transformers  # noqa: F401
+        print(f"[deps] torch={torch.__version__} diffusers={diffusers.__version__} "
+              f"peft={peft.__version__} transformers={transformers.__version__} "
+              f"accelerate={accelerate.__version__}", flush=True)
         return
     except Exception as e:
         print(f"[deps] installing ({e})", flush=True)
     subprocess.check_call([sys.executable, "-m", "pip", "install", "-q",
                            "diffusers==0.32.2", "peft==0.14.0", "accelerate==1.2.1",
                            "transformers==4.47.1", "safetensors==0.4.5"])
+    subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y", "-q", "torchao"],
+                   check=False)
 
 
 def download_selfies(urls, dest_dir):
