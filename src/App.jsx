@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { getSupabase } from './supabaseClient.js';
-import { getCachedImageUrl, resultCacheKey, invalidateLockedImages, clearResultImageCache } from './imageCache.js';
+import { getCachedImageUrl, resultCacheKey, invalidateLockedImages, clearResultImageCache, invalidateCachedImage } from './imageCache.js';
 import { saveDraft, loadDraft, clearDraft } from './draftStore.js';
 import { LANGS, useI18n } from './i18n.js';
 
@@ -60,15 +60,20 @@ function CachedImg({ cacheKey, src, headers, alt = '', onLoad, onError, ...rest 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cacheKey, src, headersKey]);
   if (!url) return <span className="cached-img-placeholder" aria-hidden="true" />;
-  return <img src={url} alt={alt} onLoad={onLoad} onError={onError} {...rest} />;
+  const handleError = () => {
+    // Cached blob didn't render (e.g. poisoned non-image): evict + direct src once.
+    if (url.startsWith('blob:')) { invalidateCachedImage(cacheKey); setUrl(src); }
+    onError?.();
+  };
+  return <img src={url} alt={alt} onLoad={onLoad} onError={handleError} {...rest} />;
 }
 
 // Example portraits are AI-generated fictional people — not real customers.
 const STYLES = [
-  { id: 'corporate', labelKey:'corporate', descKey:'corporateD', label: 'Corporate', desc: 'Classic, boardroom-ready', img: '/assets/styles/corporate.jpg', alt: 'AI example of the Corporate style: fictional woman in a navy suit' },
-  { id: 'creative', labelKey:'creative', descKey:'creativeD', label: 'Creative', desc: 'Relaxed, modern, expressive', img: '/assets/styles/creative.jpg', alt: 'AI example of the Creative style: fictional man in a black turtleneck' },
-  { id: 'linkedin', labelKey:'linkedin', descKey:'linkedinD', label: 'LinkedIn', desc: 'Clean profile-photo look', img: '/assets/styles/linkedin.jpg', alt: 'AI example of the LinkedIn style: fictional woman in a smart blazer' },
-  { id: 'executive', labelKey:'executive', descKey:'executiveD', label: 'Executive', desc: 'Premium, confident, formal', img: '/assets/styles/executive.jpg', alt: 'AI example of the Executive style: fictional man in a charcoal suit' },
+  { id: 'corporate', labelKey:'corporate', descKey:'corporateD', label: 'Corporate', desc: 'Classic, boardroom-ready', img: '/assets/styles/corporate.jpg?v=2', alt: 'AI example of the Corporate style: fictional woman in a navy suit' },
+  { id: 'creative', labelKey:'creative', descKey:'creativeD', label: 'Creative', desc: 'Relaxed, modern, expressive', img: '/assets/styles/creative.jpg?v=2', alt: 'AI example of the Creative style: fictional man in a black turtleneck' },
+  { id: 'linkedin', labelKey:'linkedin', descKey:'linkedinD', label: 'LinkedIn', desc: 'Clean profile-photo look', img: '/assets/styles/linkedin.jpg?v=2', alt: 'AI example of the LinkedIn style: fictional woman in a smart blazer' },
+  { id: 'executive', labelKey:'executive', descKey:'executiveD', label: 'Executive', desc: 'Premium, confident, formal', img: '/assets/styles/executive.jpg?v=2', alt: 'AI example of the Executive style: fictional man in a charcoal suit' },
 ];
 const GENERATION_MODES = [
   { id: 'lora', labelKey:'lora', badgeKey:'loraBadge', descKey:'loraD', label: 'LoRA training', badge: 'New poses', desc: 'Trains a mini model on your selfies (~15–25 min). New poses and outfits — identity is learned, so it can drift.' },
@@ -321,7 +326,7 @@ export default function App() {
           {STYLES.map((s) => (
             <button key={s.id} type="button" aria-pressed={style === s.id} className={`style-card ${style === s.id ? 'selected' : ''}`} onClick={() => setStyle(s.id)}>
               <span className="style-photo">
-                <CachedImg cacheKey={`style:${s.id}`} src={s.img} alt={s.alt} width="480" height="600" loading="lazy" />
+                <CachedImg cacheKey={`style:v2:${s.id}`} src={s.img} alt={s.alt} width="480" height="600" loading="lazy" />
                 <span className="style-badge">{t('aiExample')}</span>
                 {style === s.id && <span className="style-selected">{t('selected')}</span>}
               </span>

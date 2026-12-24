@@ -57,11 +57,16 @@ export function getCachedImageUrl(key, url, headers = {}) {
   const promise = (async () => {
     try {
       const hit = await idb('readonly', (s) => s.get(key));
-      if (hit?.blob) return URL.createObjectURL(hit.blob);
+      // Validate: an earlier SPA HTML fallback (200 text/html) was cached as
+      // the LinkedIn style image and rendered broken forever. Never reuse
+      // a non-image blob; drop it and refetch.
+      if (hit?.blob && hit.blob.type.startsWith('image/')) return URL.createObjectURL(hit.blob);
+      if (hit?.blob) await idb('readwrite', (s) => s.delete(key));
     } catch { /* fall through to network */ }
     const res = await fetch(url, { headers, credentials: 'same-origin', cache: 'force-cache' });
     if (!res.ok) throw new Error(`Image request failed (${res.status})`);
     const blob = await res.blob();
+    if (!blob.type.startsWith('image/')) throw new Error(`Not an image (${blob.type || 'unknown type'})`);
     try {
       await idb('readwrite', (s) => s.put({ key, blob, savedAt: Date.now() }));
       prune();
@@ -103,4 +108,10 @@ export async function invalidateLockedImages(orderId) {
 export async function clearResultImageCache() {
   await deleteMatching((k) => k.startsWith('result:'));
   notifySw({ type: 'hpm-clear-results' });
+}
+
+// Drop one cached image (e.g. it failed to render) so next load refetches.
+export async function invalidateCachedImage(key) {
+  memory.delete(key);
+  try { await idb('readwrite', (s) => s.delete(key)); } catch { /* best effort */ }
 }

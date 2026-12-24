@@ -1,7 +1,7 @@
 // HeadshotProMax service worker: cache-first for images and hashed static
 // assets so previews/details/My creations don't re-hit the backend.
 // Never caches API JSON, auth, or navigations.
-const VERSION = 'v1';
+const VERSION = 'v2'; // v2 purges v1 cache that may hold HTML-as-image
 const IMAGE_CACHE = `hpm-images-${VERSION}`;
 const STATIC_CACHE = `hpm-static-${VERSION}`;
 
@@ -30,9 +30,17 @@ async function cacheFirst(request, cacheName) {
   const cache = await caches.open(cacheName);
   const key = normalizedKey(request.url);
   const hit = await cache.match(key);
-  if (hit) return hit;
+  if (hit) {
+    // Never serve a cached non-image for an image URL (SPA HTML fallback
+    // was once cached as a style JPG); evict and refetch instead.
+    const type = hit.headers.get('content-type') || '';
+    if (!request.url.includes('/assets/styles/') && !RESULT_RE.test(new URL(request.url).pathname) || type.startsWith('image/')) return hit;
+    await cache.delete(key);
+  }
   const res = await fetch(request);
-  if (res.ok) cache.put(key, res.clone()).catch(() => {});
+  const type = res.headers.get('content-type') || '';
+  const isImageUrl = request.url.includes('/assets/styles/') || RESULT_RE.test(new URL(request.url).pathname);
+  if (res.ok && (!isImageUrl || type.startsWith('image/'))) cache.put(key, res.clone()).catch(() => {});
   return res;
 }
 
