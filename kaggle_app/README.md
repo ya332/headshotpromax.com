@@ -27,8 +27,16 @@ them to `/api/kaggle/callback`, and deletes selfies + LoRA.
 ## Limits / risks
 
 - Free quota ~30 GPU-hours/week, T4 x2 (we use 1), resets weekly.
-  One order ≈ 25–45 min incl. queue + SDXL download (no weight cache
-  across kernels, unlike Modal's volume). ~40+ orders/week max, and
+  One order ≈ 25–45 min incl. queue. SDXL weights are cached by
+  attaching Kaggle models at push time (`modelDataSources`:
+  `stabilityai/stable-diffusion-xl/pytorch/base-1-0/1` +
+  `kawchar85/sdxl-vae-fp16-fix/pytorch/default/1`, override via
+  `KAGGLE_MODEL_SOURCES`, `"none"` disables; `KAGGLE_SDXL_DATASET`
+  attaches a dataset instead/additionally). They mount read-only under
+  `/kaggle/input`; the kernel discovers them by structure
+  (`model_index.json` + `unet/`, fp16-fix VAE config) and falls back
+  to Hugging Face download if absent — no private dataset upload
+  needed. ~40+ orders/week max, and
   concurrent sessions are limited — orders queue on Kaggle.
 - **Secrets in kernel source:** injected config contains 2h signed selfie
   URLs + the webhook secret, in a private kernel visible only to the

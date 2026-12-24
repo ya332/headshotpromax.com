@@ -33,6 +33,14 @@ import time
 ORDER_CONFIG = None  # __ORDER_CONFIG_PLACEHOLDER__
 
 BASE_MODEL = "stabilityai/stable-diffusion-xl-base-1.0"
+VAE_MODEL = "madebyollin/sdxl-vae-fp16-fix"
+# Attached Kaggle model sources (server: KAGGLE_MODEL_SOURCES) mount the
+# weights read-only under /kaggle/input, so no ~6.5GB HF download per
+# order. Layout varies by Kaggle version (official usage shows
+# /kaggle/input/stable-diffusion-xl/pytorch/base-1-0/1, newer mounts use
+# /kaggle/input/models/<owner>/<model>/<framework>/<instance>/<version>),
+# so discover by structure, never hardcode. HF ids remain the fallback.
+KAGGLE_INPUT_ROOT = os.environ.get("HPM_KAGGLE_INPUT_ROOT", "/kaggle/input")
 TRIGGER = "sks"
 TRAIN_STEPS = 900
 LORA_RANK = 16
@@ -112,6 +120,63 @@ def ensure_deps():
           flush=True)
 
 
+def _walk_input(max_depth=8):
+    """Yield dirs under the Kaggle input mount, pruning deep trees."""
+    if not os.path.isdir(KAGGLE_INPUT_ROOT):
+        return
+    root_depth = KAGGLE_INPUT_ROOT.rstrip("/").count("/")
+    for dirpath, dirnames, _ in os.walk(KAGGLE_INPUT_ROOT):
+        if dirpath.count("/") - root_depth >= max_depth:
+            dirnames[:] = []
+        yield dirpath
+
+
+def find_local_sdxl():
+    """Local SDXL base dir (model_index.json + unet/) or None."""
+    for d in _walk_input():
+        if (os.path.isfile(os.path.join(d, "model_index.json"))
+                and os.path.isdir(os.path.join(d, "unet"))
+                and os.path.isdir(os.path.join(d, "text_encoder_2"))):
+            return d
+    return None
+
+
+def find_local_vae():
+    """Local fp16-fix VAE dir (AutoencoderKL config + weights) or None.
+
+    Prefer paths mentioning vae-fp16; never return the SDXL base's own
+    vae/ subfolder (that is the stock VAE with fp16 NaN issues).
+    """
+    candidates = []
+    for d in _walk_input():
+        cfg = os.path.join(d, "config.json")
+        if not os.path.isfile(cfg):
+            continue
+        try:
+            with open(cfg) as f:
+                if json.load(f).get("_class_name") != "AutoencoderKL":
+                    continue
+        except Exception:  # noqa: BLE001
+            continue
+        if not any(fn.endswith(".safetensors") for fn in os.listdir(d)):
+            continue
+        if os.path.basename(os.path.dirname(d)) == "stable-diffusion-xl" \
+                or os.path.isfile(os.path.join(os.path.dirname(d), "model_index.json")):
+            continue  # stock VAE inside the SDXL base tree
+        score = 2 if "vae-fp16" in d else 1 if "vae" in d else 0
+        candidates.append((score, d))
+    return max(candidates)[1] if candidates else None
+
+
+def resolve_weights():
+    """(base_source, vae_source, local_kwargs) — attached cache or HF."""
+    base = find_local_sdxl()
+    vae = find_local_vae()
+    print(f"[weights] base={'local ' + base if base else 'HF ' + BASE_MODEL} "
+          f"vae={'local ' + vae if vae else 'HF ' + VAE_MODEL}", flush=True)
+    return base or BASE_MODEL, vae or VAE_MODEL
+
+
 def download_selfies(urls, dest_dir):
     import requests
     from PIL import Image, ImageOps
@@ -142,9 +207,10 @@ def train_lora(selfie_paths, out_dir):
 
     print(f"[gpu] {torch.cuda.get_device_name(0)} x{torch.cuda.device_count()}", flush=True)
     device, dtype = "cuda", torch.float16  # T4: no bf16
-    vae = AutoencoderKL.from_pretrained("madebyollin/sdxl-vae-fp16-fix", torch_dtype=dtype)
+    base_src, vae_src = resolve_weights()
+    vae = AutoencoderKL.from_pretrained(vae_src, torch_dtype=dtype)
     pipe = StableDiffusionXLPipeline.from_pretrained(
-        BASE_MODEL, vae=vae, torch_dtype=dtype, variant="fp16", use_safetensors=True)
+        base_src, vae=vae, torch_dtype=dtype, variant="fp16", use_safetensors=True)
     vae, text_encoder, text_encoder_2 = pipe.vae, pipe.text_encoder, pipe.text_encoder_2
     tokenizer, tokenizer_2, unet = pipe.tokenizer, pipe.tokenizer_2, pipe.unet
     del pipe
@@ -180,7 +246,7 @@ def train_lora(selfie_paths, out_dir):
     unet.enable_gradient_checkpointing()
     params = [p for p in unet.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(params, lr=1e-4, betas=(0.9, 0.999), weight_decay=1e-2)
-    scheduler = DDPMScheduler.from_pretrained(BASE_MODEL, subfolder="scheduler")
+    scheduler = DDPMScheduler.from_pretrained(base_src, subfolder="scheduler")
     time_ids = torch.tensor([[RESOLUTION, RESOLUTION, 0, 0, RESOLUTION, RESOLUTION]],
                             device=device, dtype=dtype)
     n = latents.shape[0]
@@ -209,9 +275,10 @@ def generate(lora_dir, style, background, outfit, pack_size):
     import torch
     from diffusers import AutoencoderKL, StableDiffusionXLPipeline
 
-    vae = AutoencoderKL.from_pretrained("madebyollin/sdxl-vae-fp16-fix", torch_dtype=torch.float16)
+    base_src, vae_src = resolve_weights()
+    vae = AutoencoderKL.from_pretrained(vae_src, torch_dtype=torch.float16)
     pipe = StableDiffusionXLPipeline.from_pretrained(
-        BASE_MODEL, vae=vae, torch_dtype=torch.float16, variant="fp16",
+        base_src, vae=vae, torch_dtype=torch.float16, variant="fp16",
         use_safetensors=True).to("cuda")
     pipe.enable_vae_tiling()
     pipe.load_lora_weights(lora_dir)

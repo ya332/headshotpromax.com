@@ -406,7 +406,21 @@ async function triggerKaggleGeneration(order) {
       slug, newTitle: slugName, text: source, language: 'python',
       kernelType: 'script', isPrivate: true, enableGpu: true,
       enableInternet: true, machineShape: 'NvidiaTeslaT4',
-      datasetDataSources: [], competitionDataSources: [],
+      // Weight cache: attached Kaggle models mount read-only under
+      // /kaggle/input, skipping the ~6.5GB HF SDXL download per order.
+      // KAGGLE_MODEL_SOURCES = comma list of five-part refs
+      // owner/model/framework/instance/version (defaults: official
+      // Stability SDXL base + fp16-fix VAE). Set to "none" to disable.
+      // KAGGLE_SDXL_DATASET optionally attaches a dataset instead/additionally.
+      // Kernel discovers weights by structure and falls back to HF.
+      datasetDataSources: (process.env.KAGGLE_SDXL_DATASET || '')
+        .split(',').map((s) => s.trim()).filter(Boolean),
+      modelDataSources: process.env.KAGGLE_MODEL_SOURCES === 'none' ? []
+        : (process.env.KAGGLE_MODEL_SOURCES ||
+           'stabilityai/stable-diffusion-xl/pytorch/base-1-0/1,' +
+           'kawchar85/sdxl-vae-fp16-fix/pytorch/default/1')
+          .split(',').map((s) => s.trim()).filter(Boolean),
+      competitionDataSources: [],
       kernelDataSources: [], categoryIds: [],
     }),
   });

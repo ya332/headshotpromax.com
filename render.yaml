@@ -53,3 +53,7 @@ services:
         sync: false
       - key: KAGGLE_WEBHOOK_SECRET
         sync: false
+      - key: KAGGLE_MODEL_SOURCES
+        sync: false
+      - key: KAGGLE_SDXL_DATASET
+        sync: false
