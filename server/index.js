@@ -331,6 +331,8 @@ function hydrateOrder(row) {
     kaggle_kernel: meta.kaggle_kernel || null,
     kaggle_queued_at: meta.kaggle_queued_at || null,
     kaggle_pushed_at: meta.kaggle_pushed_at || null,
+    kaggle_manual_hold: Boolean(meta.kaggle_manual_hold),
+    kaggle_signed_url_ttl_sec: meta.kaggle_signed_url_ttl_sec || null,
     legal_accepted_at: meta.legal_accepted_at || null,
     legal_version: meta.legal_version || null,
     selfies_deleted_at: meta.selfies_deleted_at || null,
@@ -351,12 +353,57 @@ async function listOrders(limit = 100) {
   const { data } = await supabase.from('orders').select('*').order('created_at', { ascending: false }).limit(limit);
   return (data || []).map(hydrateOrder);
 }
+// Kaggle free queue can sit >1000 deep for hours (2026-12-24). A queued
+// kernel is not a stall: never watchdog-fail/delete selfies while Kaggle
+// says queued/running and the signed selfie URLs in its config are still
+// valid. URLs are minted at push with a long TTL; legacy pushes used 2h.
+const KAGGLE_SIGNED_URL_TTL_SEC = Number(process.env.KAGGLE_SIGNED_URL_TTL_SEC) || 72 * 3600;
+const kaggleStatusCache = new Map();
+async function kaggleKernelStatus(order) {
+  const slug = String(order?.kaggle_kernel || '').split('/').pop();
+  if (!slug || !process.env.KAGGLE_USERNAME) return null;
+  const hit = kaggleStatusCache.get(slug);
+  if (hit && Date.now() - hit.at < 60_000) return hit.status;
+  try {
+    const auth = process.env.KAGGLE_API_TOKEN ? `Bearer ${process.env.KAGGLE_API_TOKEN}`
+      : `Basic ${Buffer.from(`${process.env.KAGGLE_USERNAME}:${process.env.KAGGLE_KEY}`).toString('base64')}`;
+    const res = await fetch(`https://www.kaggle.com/api/v1/kernels/status?userName=${encodeURIComponent(process.env.KAGGLE_USERNAME)}&kernelSlug=${encodeURIComponent(slug)}`,
+      { headers: { Authorization: auth } });
+    const body = await res.json().catch(() => ({}));
+    const status = res.ok ? (body.status || null) : null;
+    kaggleStatusCache.set(slug, { at: Date.now(), status });
+    return status;
+  } catch { return null; }
+}
 async function failIfStale(order) {
   if (!order || !['paid', 'queued_for_generation', 'generating'].includes(order.status)) return order;
   // Held in our server-side Kaggle queue: waiting for the single Kaggle
   // slot is not a stall. The active order's watchdog frees the slot and
   // advanceKaggleQueue() then pushes this one (fresh signed URLs then).
-  if (isHeldKaggleOrder(order)) return order;
+  if (isHeldKaggleOrder(order) || order.kaggle_manual_hold) return order;
+  if (isActiveKaggleOrder(order)) {
+    const pushedAt = Date.parse(order.kaggle_pushed_at || '') || 0;
+    const ttlSec = Number(order.kaggle_signed_url_ttl_sec) || 7200; // legacy pushes
+    const ageMs = pushedAt ? Date.now() - pushedAt : 0;
+    const kStatus = await kaggleKernelStatus(order).catch(() => null);
+    if (kStatus === 'queued' || kStatus === 'running') {
+      // URLs still valid: waiting in Kaggle's queue, selfies protected.
+      if (!pushedAt || ageMs < (ttlSec - 600) * 1000) return order;
+      if (kStatus === 'running') return order; // already downloaded selfies
+      // Queued past URL expiry: this kernel version can only fail on
+      // download. Re-hold (selfies kept); queue advance re-pushes a fresh
+      // version with fresh long-TTL URLs. Stale callbacks are ignored
+      // while held (see handleGenerationCallback).
+      await logEvent(order.id, 'kaggle_rehold',
+        `Kernel queued past signed-URL expiry (${Math.round(ageMs / 60000)} min); re-held for fresh push, selfies preserved`).catch(() => {});
+      return updateOrder(order.id, { status: 'queued_for_generation', error: null,
+        generation_provider: 'kaggle', kaggle_kernel: null, kaggle_pushed_at: null,
+        kaggle_signed_url_ttl_sec: null,
+        kaggle_queued_at: order.kaggle_queued_at || new Date().toISOString() });
+    }
+    // Status check failed/unknown: fail open while URLs could be valid.
+    if (!kStatus && pushedAt && ageMs < ttlSec * 1000) return order;
+  }
   const since = Date.parse(order.updated_at || order.created_at) || 0;
   if (!since || Date.now() - since < GENERATION_TIMEOUT_MS) return order;
   await logEvent(order.id, 'generation_timeout', `No result within ${GENERATION_TIMEOUT_MS / 60000} min; marked failed by watchdog`).catch(() => {});
@@ -383,6 +430,8 @@ function toDbOrder(order) {
   delete payload.kaggle_kernel;
   delete payload.kaggle_queued_at;
   delete payload.kaggle_pushed_at;
+  delete payload.kaggle_manual_hold;
+  delete payload.kaggle_signed_url_ttl_sec;
   delete payload.presentation; // metadata only; live table has no such column
   delete payload.generation_mode; // metadata only
   delete payload.legal_accepted_at; delete payload.legal_version; delete payload.selfies_deleted_at; delete payload.refund_status; delete payload.refund_requested_at; delete payload.guest; delete payload.unlocked; delete payload.unlock_kind; delete payload.client_request_id; delete payload.retry; delete payload.ip_hash;
@@ -396,6 +445,8 @@ function toDbOrder(order) {
     ...(order.kaggle_kernel ? { kaggle_kernel: order.kaggle_kernel } : {}),
     ...(order.kaggle_queued_at ? { kaggle_queued_at: order.kaggle_queued_at } : {}),
     ...(order.kaggle_pushed_at ? { kaggle_pushed_at: order.kaggle_pushed_at } : {}),
+    ...(order.kaggle_manual_hold ? { kaggle_manual_hold: true } : {}),
+    ...(order.kaggle_signed_url_ttl_sec ? { kaggle_signed_url_ttl_sec: order.kaggle_signed_url_ttl_sec } : {}),
     ...(order.legal_accepted_at ? { legal_accepted_at: order.legal_accepted_at } : {}),
     ...(order.legal_version ? { legal_version: order.legal_version } : {}),
     ...(order.selfies_deleted_at ? { selfies_deleted_at: order.selfies_deleted_at } : {}),
@@ -408,7 +459,7 @@ function toDbOrder(order) {
     app_status: order.status };
   // Explicit null clears a metadata field (e.g. kaggle_queued_at once the
   // kernel is actually pushed, kaggle_kernel when an order is re-held).
-  for (const f of ['generation_provider', 'modal_job_id', 'kaggle_kernel', 'kaggle_queued_at', 'kaggle_pushed_at']) {
+  for (const f of ['generation_provider', 'modal_job_id', 'kaggle_kernel', 'kaggle_queued_at', 'kaggle_pushed_at', 'kaggle_manual_hold', 'kaggle_signed_url_ttl_sec']) {
     if (order[f] === null) delete payload.metadata[f];
   }
   // Normalize any legacy bare marker to a per-order unique value.
@@ -626,7 +677,7 @@ async function triggerModalGeneration(order) {
   if (selfiePaths.length < 6) throw new Error('Upload at least 6 selfies for this order.');
   const selfieUrls = [];
   for (const p of selfiePaths.slice(0, 12)) {
-    const { data, error } = await supabase.storage.from('selfies').createSignedUrl(p, 7200);
+    const { data, error } = await supabase.storage.from('selfies').createSignedUrl(p, KAGGLE_SIGNED_URL_TTL_SEC);
     if (error || !data?.signedUrl) throw new Error('Could not sign a selfie URL for Modal.');
     selfieUrls.push(data.signedUrl);
   }
@@ -658,7 +709,8 @@ async function triggerModalGeneration(order) {
 // ---------- AI generation: Kaggle LoRA (free T4, when configured) ----------
 // Pushes kaggle_app/kernel.py as a PRIVATE script kernel per order via the
 // Kaggle API (basic auth username:key), config injected into the source.
-// SECURITY: injected config holds 2h signed selfie URLs + webhook secret,
+// SECURITY: injected config holds long-TTL (72h) signed selfie URLs +
+// webhook secret,
 // visible only to the Kaggle account owner in that private kernel. Rotate
 // KAGGLE_WEBHOOK_SECRET periodically; delete old hpm-* kernels.
 async function signedSelfieUrls(order, providerLabel) {
@@ -734,6 +786,7 @@ async function triggerKaggleGeneration(order) {
     `Kaggle kernel ${slug} mode=${normalizeGenerationMode(order.generation_mode)} (${selfieUrls.length} selfies, ${order.style}/${order.background}/${order.outfit}/${order.presentation || 'unspecified'})`);
   return updateOrder(order.id, { status: 'generating', error: null,
     generation_provider: 'kaggle', kaggle_kernel: slug,
+    kaggle_manual_hold: null, kaggle_signed_url_ttl_sec: KAGGLE_SIGNED_URL_TTL_SEC,
     kaggle_pushed_at: new Date().toISOString(), kaggle_queued_at: null });
 }
 
@@ -770,6 +823,14 @@ async function enqueueOrPushKaggle(orderInput) {
   return withKaggleLock(async () => {
     const order = await getOrder(orderInput.id).catch(() => null) || orderInput;
     if (['ready', 'failed'].includes(order.status)) return order;
+    if (order.kaggle_manual_hold) {
+      // Operator/user hold: stay in server queue, selfies protected,
+      // never auto-push until the hold is cleared.
+      if (isHeldKaggleOrder(order)) return order;
+      return updateOrder(order.id, { status: 'queued_for_generation', error: null,
+        generation_provider: 'kaggle', kaggle_kernel: null, kaggle_pushed_at: null,
+        kaggle_queued_at: order.kaggle_queued_at || new Date().toISOString() });
+    }
     // Already pushed to Kaggle (duplicate checkout/webhook/poll): never
     // push the same order twice. Retry clears kaggle_kernel first.
     if (isActiveKaggleOrder(order) && order.kaggle_kernel) return order;
@@ -808,7 +869,7 @@ async function advanceKaggleQueue(reason = 'advance', { force = false } = {}) {
       const checked = await failIfStale(o).catch(() => o);
       if (isActiveKaggleOrder(checked)) return null; // slot still busy
     }
-    const held = rows.filter(isHeldKaggleOrder)
+    const held = rows.filter((o) => isHeldKaggleOrder(o) && !o.kaggle_manual_hold)
       .sort((a, b) => kaggleQueuedTime(a) - kaggleQueuedTime(b) || String(a.id).localeCompare(String(b.id)));
     if (!held.length) return null;
     await logEvent(held[0].id, 'kaggle_queue_advance', `Kaggle slot free (${reason}); pushing held order`);
@@ -901,6 +962,12 @@ async function handleGenerationCallback(provider, req, res) {
     return res.json({ ok: true, idempotent: true }); // callback retry
   }
   try {
+    if (status !== 'ready' && (isHeldKaggleOrder(order) || order.kaggle_manual_hold)) {
+      // Stale kernel version (re-held after URL expiry / manual hold):
+      // its failure must not fail the order or delete protected selfies.
+      await logEvent(order_id, 'stale_callback_ignored', `${provider}: ${error || 'failure'} (order held, selfies preserved)`);
+      return res.json({ ok: true, stale: true });
+    }
     if (status !== 'ready' || !Array.isArray(images_b64) || !images_b64.length) {
       await logEvent(order_id, 'generation_failed', `${provider}: ${error || 'no images returned'}`);
       await updateOrder(order_id, { status: 'failed',
@@ -1007,6 +1074,7 @@ app.get('/api/health', (req, res) => {
     modalConfigured: modalReady,
     kaggleConfigured: kaggleReady,
     kaggleTimeoutSec: 5400,
+    kaggleSignedUrlTtlSec: KAGGLE_SIGNED_URL_TTL_SEC,
     kaggleSerialized: true,
     cloudflareConfigured: cloudflareReady,
     packSize: PACK_SIZE,
