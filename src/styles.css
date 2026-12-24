@@ -414,3 +414,7 @@ input:disabled { opacity: .65; }
 .mode-card small { color: var(--muted); line-height: 1.5; }
 .mode-badge { justify-self: start; font-size: .72rem; font-weight: 800; letter-spacing: .02em;
   padding: .22rem .55rem; border-radius: 999px; background: rgba(14,165,233,.16); color: #7dd3fc; }
+
+/* Language selector (i18n) */
+.lang-select { height:44px; padding:0 .6rem; border-radius:999px; font-weight:700; font-size:.9rem; cursor:pointer; flex:none; }
+@media (max-width:640px){ .lang-select{ height:40px; flex:1; } }
