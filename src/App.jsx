@@ -453,6 +453,25 @@ function OrderIdChip({ id }) {
   );
 }
 
+const SUPPORT_TOPICS = [
+  { id: 'not_like_me', label: 'topicNotLikeMe', msg: 'msgNotLikeMe' },
+  { id: 'generation_failed', label: 'topicFailed', msg: 'msgFailed' },
+  { id: 'refund', label: 'topicRefund', msg: 'msgRefund' },
+  { id: 'unlock_payment', label: 'topicUnlock', msg: 'msgUnlock' },
+  { id: 'other', label: 'topicOther', msg: null },
+];
+function supportHref(orderId, topic) {
+  const q = new URLSearchParams();
+  if (orderId) q.set('order', orderId);
+  if (topic) q.set('topic', topic);
+  const qs = q.toString();
+  return `/support${qs ? `?${qs}` : ''}`;
+}
+function GetHelpButton({ orderId, topic, className = '' }) {
+  const { t } = useI18n();
+  return <a className={`btn btn-help btn-lg ${className}`} href={supportHref(orderId, topic)}>🛟 {t('getHelp')}</a>;
+}
+
 function OrderStatus({ orderId, onReset }) {
   const { t } = useI18n();
   const { user, supabase } = useAuth();
@@ -488,6 +507,7 @@ function OrderStatus({ orderId, onReset }) {
         <div className="status-actions">
           <a className="btn btn-primary btn-lg" href="/">{t('backHome')}</a>
           <a className="btn btn-ghost btn-lg" href="/my">{t('my')}</a>
+          <GetHelpButton orderId={orderId} topic={status === 'failed' ? 'generation_failed' : status === 'ready' ? 'not_like_me' : undefined} />
         </div>
         {error && <p className="error">{error}</p>}
         {!data && !error && <Loading label={t('loadingOrder')} />}
@@ -501,7 +521,7 @@ function OrderStatus({ orderId, onReset }) {
               <p className="notice-note" role="status">{t('failedPolicy')}</p>
               {refundMsg && <p className="notice-note" role="status">{refundMsg}</p>}
               <div className="status-actions">
-                <a className="btn btn-primary btn-lg" href={`/support?order=${orderId}`}>{t('createTicket')}</a>
+                <a className="btn btn-primary btn-lg" href={supportHref(orderId, 'generation_failed')}>{t('createTicket')}</a>
                 <button className="btn btn-ghost btn-lg" onClick={async () => {
                   const r = await fetch(`/api/orders/${orderId}/refund-request`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
                   const j = await r.json().catch(() => ({}));
@@ -522,6 +542,7 @@ function OrderStatus({ orderId, onReset }) {
                   const j = await r.json().catch(() => ({}));
                   if (j.url) window.location.href = j.url; else setError(j.error || 'Could not start checkout.');
                 }}>{t('unlockBtn')}</button>
+                <GetHelpButton orderId={orderId} topic="unlock_payment" />
               </div>
             )}
             {data.results?.length > 0 && (
@@ -538,6 +559,7 @@ function OrderStatus({ orderId, onReset }) {
             )}
             <div className="status-actions">
               <a className="btn btn-primary btn-lg" href="/">{t('backHome')}</a>
+              <GetHelpButton orderId={orderId} topic={status === 'failed' ? 'generation_failed' : status === 'ready' ? 'not_like_me' : undefined} />
               <button className="btn btn-ghost btn-lg" onClick={onReset}>{t('createMore')}</button>
             </div>
           </>
@@ -743,7 +765,7 @@ function MyCreationsPage() {
               <a className="btn btn-primary btn-lg" href={href}>
                 {ready ? t('viewHeadshots') : failed ? t('viewDetails') : t('viewStatus')}
               </a>
-              {failed && <a className="btn btn-ghost" href={`/support?order=${o.id}`}>{t('getHelp')}</a>}
+              <GetHelpButton orderId={o.id} topic={failed ? 'generation_failed' : ready ? 'not_like_me' : undefined} />
               {!['paid','queued_for_generation','generating'].includes(o.status) && (
                 <button className="btn btn-ghost" onClick={async () => {
                   if (!window.confirm(t('confirmDelete'))) return;
@@ -927,10 +949,20 @@ function SupportPage() {
   const { t } = useI18n();
   const { session, user, supabase } = useAuth();
   const params = new URLSearchParams(window.location.search);
+  const initialTopic = SUPPORT_TOPICS.find((x) => x.id === params.get('topic'))
+    || SUPPORT_TOPICS.find((x) => t(x.label) === params.get('subject')) || null;
   const [email, setEmail] = useState('');
-  const [subject, setSubject] = useState('');
-  const [message, setMessage] = useState('');
+  const [topic, setTopic] = useState(initialTopic?.id || '');
+  const [subject, setSubject] = useState(params.get('subject') || (initialTopic ? t(initialTopic.label) : ''));
+  const [message, setMessage] = useState(initialTopic?.msg ? t(initialTopic.msg) : '');
   const [orderId, setOrderId] = useState(params.get('order') || '');
+  function pickTopic(x) {
+    setTopic(x.id);
+    setSubject(t(x.label));
+    // Replace message only if untouched/template, keep anything user typed.
+    const templates = SUPPORT_TOPICS.filter((y) => y.msg).map((y) => t(y.msg));
+    if (!message.trim() || templates.includes(message)) setMessage(x.msg ? t(x.msg) : '');
+  }
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [sent, setSent] = useState(null);
@@ -954,7 +986,7 @@ function SupportPage() {
         body: JSON.stringify({ email, subject, message, order_id: orderId || undefined }) });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || 'Could not send your ticket.');
-      setSent(json.ticket); setSubject(''); setMessage('');
+      setSent(json.ticket); setSubject(''); setMessage(''); setTopic('');
     } catch (err) { setError(err.message); }
     setBusy(false);
   }
@@ -977,6 +1009,17 @@ function SupportPage() {
           <form className="auth-form" onSubmit={submit}>
             <label>{t('email')}<input type="email" required autoComplete="email" value={email} disabled={!!user}
               onChange={(e) => setEmail(e.target.value)} placeholder="you@example.com" /></label>
+            <fieldset className="topic-fieldset">
+              <legend>{t('topic')}</legend>
+              <div className="topic-chips">
+                {SUPPORT_TOPICS.map((x) => (
+                  <button key={x.id} type="button" aria-pressed={topic === x.id}
+                    className={`topic-chip${topic === x.id ? ' selected' : ''}`} onClick={() => pickTopic(x)}>
+                    {t(x.label)}
+                  </button>
+                ))}
+              </div>
+            </fieldset>
             <label>{t('subject')}<input type="text" required maxLength={120} value={subject}
               onChange={(e) => setSubject(e.target.value)} placeholder={t('subjectPh')} /></label>
             <label>{t('orderId')} <span className="muted">{t('optional')}</span><input type="text" maxLength={64} value={orderId}
