@@ -60,11 +60,25 @@ const isAdminEmail = (e) => String(e || '').trim().toLowerCase() === ADMIN_EMAIL
 // after supabase.auth.getUser(token) validates the bearer token server-side,
 // so typing the admin email into the guest funnel grants nothing.
 export const isVerifiedAdmin = (req) => isAdminEmail(req?.user?.email);
+// Client IP for rate limits: Express `trust proxy: 1` derives req.ip from
+// X-Forwarded-For trusting only Render's proxy hop, so a client-supplied
+// XFF prefix / body field can't spoof it. cf-connecting-ip is honoured
+// ONLY if TRUST_CLOUDFLARE_IP=1 (set when actually behind Cloudflare);
+// on the direct Render origin that header is client-spoofable.
+export function clientIp(req) {
+  if (process.env.TRUST_CLOUDFLARE_IP === '1') {
+    const cf = String(req.headers['cf-connecting-ip'] || '').trim();
+    if (cf) return cf.replace(/^::ffff:/, '');
+  }
+  return String(req.ip || req.socket?.remoteAddress || 'unknown').replace(/^::ffff:/, '');
+}
+// Raw IPs are never stored: orders carry an HMAC hash for DB-side counting.
+export const ipHash = (req) => crypto.createHmac('sha256', GUEST_SECRET).update(`ip:${clientIp(req)}`).digest('hex').slice(0, 32);
 const guestBuckets = new Map();
 function guestAbuseCheck(req, email, exempt = false) {
   if (exempt) return true;
   const day = 24*60*60*1000, now = Date.now();
-  for (const key of [`email:${email}`, `ip:${req.ip}`]) {
+  for (const key of [`email:${email}`, `ip:${clientIp(req)}`]) {
     const hits = (guestBuckets.get(key) || []).filter((h) => now - h.t < day);
     guestBuckets.set(key, hits);
     if (hits.length >= 3) return false;
@@ -74,7 +88,7 @@ function guestAbuseCheck(req, email, exempt = false) {
 function guestAbuseRecord(req, email, orderId, exempt = false) {
   if (exempt) return;
   const now = Date.now();
-  for (const key of [`email:${email}`, `ip:${req.ip}`]) {
+  for (const key of [`email:${email}`, `ip:${clientIp(req)}`]) {
     const hits = guestBuckets.get(key) || [];
     if (!hits.some((h) => h.orderId === orderId)) hits.push({ t: now, orderId });
     guestBuckets.set(key, hits);
@@ -90,15 +104,40 @@ function guestAbuseRelease(orderId) {
 // DB status 'paid' covers paid/queued/generating/ready; 'pending'
 // (created/uploaded/checkout) and 'failed' never count. Logged-in/admin
 // orders with the same email don't count either (guest metadata only).
-async function guestGeneratedCount(email, exempt = false) {
-  if (!supabase || exempt) return 0;
+async function countPaidOrders({ email = null, ipHashValue = null, userId = null, guestOnly = false }) {
+  if (!supabase) return 0;
   const since = new Date(Date.now() - 24*60*60*1000).toISOString();
-  const { count, error } = await supabase.from('orders')
-    .select('id', { count: 'exact', head: true })
-    .eq('email', email).eq('status', 'paid')
-    .eq('metadata->>guest', 'true').gte('created_at', since);
-  if (error) { console.error('[guest] count failed', error.message); return 0; }
+  let q = supabase.from('orders').select('id', { count: 'exact', head: true })
+    .eq('status', 'paid').gte('updated_at', since);
+  if (email) q = q.eq('email', email);
+  if (ipHashValue) q = q.eq('metadata->>ip_hash', ipHashValue);
+  if (userId) q = q.eq('user_id', userId);
+  if (guestOnly) q = q.eq('metadata->>guest', 'true');
+  const { count, error } = await q;
+  if (error) { console.error('[limits] count failed', error.message); return 0; }
   return count || 0;
+}
+// Guest free preview: BOTH limits independently, 3/day per email AND
+// 3/day per IP (rotating fake emails from one IP still blocks). DB counts
+// survive restarts/redeploys; in-memory buckets cover the same process.
+async function guestGeneratedCount(email, exempt = false) {
+  if (exempt) return 0;
+  return countPaidOrders({ email, guestOnly: true });
+}
+async function guestIpGeneratedCount(req, exempt = false) {
+  if (exempt) return 0;
+  return countPaidOrders({ ipHashValue: ipHash(req), guestOnly: true });
+}
+// Logged-in sanity caps (paid product, so generous): 20 generation
+// starts/day per account AND 20/day per IP. Verified admin exempt.
+const ACCOUNT_DAILY_LIMIT = 20;
+async function accountLimitReached(req) {
+  if (isVerifiedAdmin(req) || !req.user?.id) return false;
+  const [byAccount, byIp] = await Promise.all([
+    countPaidOrders({ userId: req.user.id }),
+    countPaidOrders({ ipHashValue: ipHash(req) }),
+  ]);
+  return byAccount >= ACCOUNT_DAILY_LIMIT || byIp >= ACCOUNT_DAILY_LIMIT;
 }
 // Is this delivery email already a registered account? Primary source is
 // Supabase Auth via the service-role admin API (profiles is not populated
@@ -176,7 +215,7 @@ function rateLimit(max, windowMs) {
     // per-IP limits. Requires optionalAuth to run before rateLimit on
     // those routes; a typed admin email in the body grants nothing.
     if (isVerifiedAdmin(req) && (req.path === '/api/guest/orders' || req.path === '/api/orders' || /^\/api\/orders\/[^/]+\/checkout$/.test(req.path))) return next();
-    const key = `${req.ip}:${req.path.split('/').slice(0,3).join('/')}`;
+    const key = `${clientIp(req)}:${req.path.split('/').slice(0,3).join('/')}`;
     const now = Date.now();
     const hits = (rateBuckets.get(key) || []).filter((t) => now - t < windowMs);
     if (hits.length >= max) return res.status(429).json({ error: 'Too many requests. Please wait a minute and try again.' });
@@ -299,6 +338,7 @@ function hydrateOrder(row) {
     refund_requested_at: meta.refund_requested_at || null,
     guest: Boolean(meta.guest), unlocked: Boolean(meta.unlocked), unlock_kind: meta.unlock_kind || null,
     client_request_id: meta.client_request_id || null,
+    ip_hash: meta.ip_hash || null,
     status: meta.app_status || row.status };
 }
 // User-facing state machine: only Generating / Completed / Failed.
@@ -345,7 +385,7 @@ function toDbOrder(order) {
   delete payload.kaggle_pushed_at;
   delete payload.presentation; // metadata only; live table has no such column
   delete payload.generation_mode; // metadata only
-  delete payload.legal_accepted_at; delete payload.legal_version; delete payload.selfies_deleted_at; delete payload.refund_status; delete payload.refund_requested_at; delete payload.guest; delete payload.unlocked; delete payload.unlock_kind; delete payload.client_request_id; delete payload.retry;
+  delete payload.legal_accepted_at; delete payload.legal_version; delete payload.selfies_deleted_at; delete payload.refund_status; delete payload.refund_requested_at; delete payload.guest; delete payload.unlocked; delete payload.unlock_kind; delete payload.client_request_id; delete payload.retry; delete payload.ip_hash;
   payload.metadata = { ...(order.metadata || {}),
     style: order.style, background: order.background, outfit: order.outfit,
     ...(order.presentation ? { presentation: order.presentation } : {}),
@@ -364,6 +404,7 @@ function toDbOrder(order) {
     ...(order.guest ? { guest: true } : {}), ...(order.unlocked ? { unlocked: true } : {}),
     ...(order.unlock_kind ? { unlock_kind: order.unlock_kind } : {}),
     ...(order.client_request_id ? { client_request_id: order.client_request_id } : {}),
+    ...(order.ip_hash ? { ip_hash: order.ip_hash } : {}),
     app_status: order.status };
   // Explicit null clears a metadata field (e.g. kaggle_queued_at once the
   // kernel is actually pushed, kaggle_kernel when an order is re-held).
@@ -1017,12 +1058,14 @@ app.post('/api/orders', requireAuth, rateLimit(10, 60_000), async (req, res) => 
   if (!ALLOWED.generation_mode.includes(mode)) {
     return res.status(400).json({ error: 'Please choose a generation mode: LoRA training or Face + Head tower.' });
   }
+  if (await accountLimitReached(req)) return res.status(429).json({ error: 'Daily limit reached for this account. Please try again tomorrow or contact support.' });
   const { key: idemKey, existing: idemExisting } = await findIdempotentOrder(req, email);
   if (idemExisting) return res.status(200).json({ order: { ...idemExisting, email: maskEmail(idemExisting.email) }, idempotent: true });
   const order = {
     id: crypto.randomUUID(),
     email,
     client_request_id: idemKey || null,
+    ip_hash: ipHash(req),
     user_id: req.user?.id || null,
     style,
     background,
@@ -1057,9 +1100,9 @@ app.post('/api/orders', requireAuth, rateLimit(10, 60_000), async (req, res) => 
 const emailCheckBuckets = new Map();
 function emailCheckRateLimit(req, res, next) {
   const now = Date.now(), windowMs = 60_000, max = 15;
-  const hits = (emailCheckBuckets.get(req.ip) || []).filter((t) => now - t < windowMs);
+  const hits = (emailCheckBuckets.get(clientIp(req)) || []).filter((t) => now - t < windowMs);
   if (hits.length >= max) return res.status(429).json({ error: 'Too many requests. Please wait a minute and try again.' });
-  hits.push(now); emailCheckBuckets.set(req.ip, hits);
+  hits.push(now); emailCheckBuckets.set(clientIp(req), hits);
   if (emailCheckBuckets.size > 10000) emailCheckBuckets.clear();
   next();
 }
@@ -1093,8 +1136,9 @@ app.post('/api/guest/orders', optionalAuth, rateLimit(5, 60_000), async (req, re
     return res.status(200).json({ order: { ...idemExisting, email: maskEmail(idemExisting.email) }, token, accessUrl: `${APP_URL}/?order=${idemExisting.id}&token=${token}`, idempotent: true }); }
   if (!guestAbuseCheck(req, email, gate.exempt)) return res.status(429).json({ error: 'Free preview limit reached for today. Please log in or try again tomorrow.' });
   if ((await guestGeneratedCount(email, gate.exempt)) >= 3) return res.status(429).json({ error: 'Free preview limit reached for this email today.' });
+  if ((await guestIpGeneratedCount(req, gate.exempt)) >= 3) return res.status(429).json({ error: 'Free preview limit reached for today. Please log in or try again tomorrow.' });
   // Verified same-email user: link the order to their account.
-  const order = { id: crypto.randomUUID(), email, client_request_id: idemKey || null, user_id: gate.sameUser ? req.user.id : null, guest: true, unlocked: false,
+  const order = { id: crypto.randomUUID(), email, client_request_id: idemKey || null, user_id: gate.sameUser ? req.user.id : null, guest: true, unlocked: false, ip_hash: ipHash(req),
     style, background, outfit, presentation, generation_mode: mode,
     legal_accepted_at: new Date().toISOString(), legal_version: String(legal_version || LEGAL_VERSION).slice(0,32),
     status: 'created', amount_cents: PRICE_CENTS, created_at: new Date().toISOString(), updated_at: new Date().toISOString() };
@@ -1176,13 +1220,13 @@ app.post('/api/orders/:id/checkout', optionalAuth, rateLimit(20, 60_000), async 
     // Enforce at generation start too (orders created earlier in bulk
     // can't bypass), then record: only generating/generated previews
     // count toward 3/day.
-    if (!guestAbuseCheck(req, order.email, gate.exempt) || (await guestGeneratedCount(order.email, gate.exempt)) >= 3) {
+    if (!guestAbuseCheck(req, order.email, gate.exempt) || (await guestGeneratedCount(order.email, gate.exempt)) >= 3 || (await guestIpGeneratedCount(req, gate.exempt)) >= 3) {
       return res.status(429).json({ error: 'Free preview limit reached for this email today.' });
     }
     guestAbuseRecord(req, order.email, order.id, gate.exempt);
     try {
       await logEvent(order.id, 'guest_preview_started', 'Guest free preview generation');
-      const started = await updateOrder(order.id, { status: 'paid',
+      const started = await updateOrder(order.id, { status: 'paid', ip_hash: ipHash(req),
         ...(gate.sameUser ? { user_id: req.user.id } : {}),
         ...(gate.exempt ? { amount_cents: 0, checkout_kind: 'admin', unlocked: true, unlock_kind: 'admin', stripe_session_id: `admin:${order.id}` }
           : { amount_cents: PRICE_CENTS, checkout_kind: 'guest_preview', stripe_session_id: `guest:${order.id}` }) });
@@ -1206,6 +1250,7 @@ app.post('/api/orders/:id/checkout', optionalAuth, rateLimit(20, 60_000), async 
       return res.status(500).json({ error: 'Could not start checkout.' });
     }
   }
+  if (req.user && await accountLimitReached(req)) return res.status(429).json({ error: 'Daily limit reached for this account. Please try again tomorrow or contact support.' });
   if (!stripe) {
     // Demo mode: skip payment, queue generation, send user to the status page.
     try {
