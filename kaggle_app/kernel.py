@@ -42,6 +42,7 @@ VAE_MODEL = "madebyollin/sdxl-vae-fp16-fix"
 # so discover by structure, never hardcode. HF ids remain the fallback.
 KAGGLE_INPUT_ROOT = os.environ.get("HPM_KAGGLE_INPUT_ROOT", "/kaggle/input")
 TRIGGER = "sks"
+SUBJECT = os.environ.get("HPM_SUBJECT", "man")  # TODO: per-order gender field before selling; admin test is a man
 TRAIN_STEPS = 550  # batch 2 => 1100 samples seen (was 900x1)
 TRAIN_BATCH = 2
 GEN_STEPS = 25  # was 30; SDXL quality plateau, -17% gen time
@@ -217,9 +218,9 @@ def train_lora(selfie_paths, out_dir):
     tokenizer, tokenizer_2, unet = pipe.tokenizer, pipe.tokenizer_2, pipe.unet
     del pipe
     for m in (vae, text_encoder, text_encoder_2):
-        m.to(device, dtype=dtype).eval()
+        m.to(device).to(dtype).eval()  # cast on GPU; CPU cast took ~4min
         m.requires_grad_(False)
-    prompt = f"a photo of {TRIGGER} person"
+    prompt = f"a photo of {TRIGGER} {SUBJECT}"
     with torch.no_grad():
         latents = []
         for p in selfie_paths:
@@ -240,7 +241,7 @@ def train_lora(selfie_paths, out_dir):
     del vae, text_encoder, text_encoder_2
     torch.cuda.empty_cache()
 
-    unet.to(device, dtype=dtype)
+    unet.to(device).to(torch.float32)  # fp32 master weights; pure fp16 training NaNs
     unet.requires_grad_(False)
     unet.add_adapter(LoraConfig(r=LORA_RANK, lora_alpha=LORA_RANK,
                                 init_lora_weights="gaussian",
@@ -266,9 +267,12 @@ def train_lora(selfie_paths, out_dir):
         noise = torch.randn_like(clean)
         t = torch.randint(0, scheduler.config.num_train_timesteps, (TRAIN_BATCH,), device=device).long()
         noisy = scheduler.add_noise(clean.float(), noise.float(), t).to(dtype)
-        pred = unet(noisy, t, embeds_b,
-                    added_cond_kwargs={"text_embeds": pooled_b, "time_ids": time_ids_b}).sample
+        with torch.autocast("cuda", dtype=torch.float16):
+            pred = unet(noisy, t, embeds_b.float(),
+                        added_cond_kwargs={"text_embeds": pooled_b.float(), "time_ids": time_ids_b.float()}).sample
         loss = F.mse_loss(pred.float(), noise.float())
+        if not torch.isfinite(loss):
+            raise RuntimeError(f"training loss non-finite at step {step}: {loss.item()}")
         loss.backward()
         torch.nn.utils.clip_grad_norm_(params, 1.0)
         opt.step()
@@ -333,19 +337,28 @@ def generate(lora_dir, style, background, outfit, pack_size):
     except TypeError:
         pipe.load_lora_weights(lora_dir)
         adapter = "default_0"
+    present = set()
+    try:
+        present = set(pipe.get_list_adapters().get("unet", []))
+    except Exception:
+        pass
+    print(f"[generate] adapters present={present}", flush=True)
+    if present and adapter not in present:
+        adapter = next(iter(present))
+    if not present:
+        raise RuntimeError("LoRA adapter did not load (no adapters present); refusing base-model generation")
     if hasattr(pipe, "set_adapters"):
-        _optional("set_adapters", pipe.set_adapters, [adapter],
-                  adapter_weights=[0.9])
+        pipe.set_adapters([adapter], adapter_weights=[0.9])
     backgrounds = [background] + [b for b in BG_PROMPT if b != background]
     images_b64 = []
     for i in range(pack_size):
         bg = BG_PROMPT[backgrounds[i % len(backgrounds)]]
         prompt = (
-            f"{STYLE_PROMPT.get(style, STYLE_PROMPT['corporate'])} of {TRIGGER} person, "
+            f"{STYLE_PROMPT.get(style, STYLE_PROMPT['corporate'])} of {TRIGGER} {SUBJECT}, "
             f"wearing a {outfit}, {bg}, head and shoulders, looking at camera, "
             "natural expression, soft studio lighting, photorealistic, "
             "natural skin texture, sharp focus, 85mm portrait lens")
-        img = pipe(prompt, negative_prompt=NEGATIVE, width=768, height=1024,
+        img = pipe(prompt, negative_prompt=NEGATIVE + (", woman, female, feminine" if SUBJECT == "man" else ", man, male, masculine" if SUBJECT == "woman" else ""), width=768, height=1024,
                    num_inference_steps=GEN_STEPS, guidance_scale=6.0,
                    generator=torch.Generator("cuda").manual_seed(1000 + i)).images[0]
         buf = io.BytesIO()
