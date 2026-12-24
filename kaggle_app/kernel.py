@@ -59,6 +59,14 @@ def negative_for(presentation):
     return ", different gender presentation"
 TRAIN_STEPS = 550  # batch 2 => 1100 samples seen (was 900x1)
 TRAIN_BATCH = 2
+# Identity loss (2026-12-24: LoRA outputs were a consistent generic man,
+# not the user — diffusion MSE alone does not penalize wrong identity).
+# loss = diffusion_mse + IDENTITY_LAMBDA * (1 - cos(face_emb(x0_hat crop),
+# face_emb(selfie crop))) where x0_hat is the predicted clean latent at
+# timestep t, VAE-decoded differentiably. Only applied at t <= IDENTITY_T_MAX:
+# at high t x0_hat is blurry/unstable and face embeddings are meaningless.
+IDENTITY_LAMBDA = float(os.environ.get("HPM_IDENTITY_LAMBDA", "1.0"))
+IDENTITY_T_MAX = 600
 GEN_STEPS = 25  # was 30; SDXL quality plateau, -17% gen time
 LORA_RANK = 16
 RESOLUTION = 768
@@ -307,6 +315,114 @@ def download_selfies_raw(urls, dest_dir):
     return paths
 
 
+# ---------- Identity embedding loss ----------
+# ArcFace via insightface is ONNX (onnxruntime): no gradient w.r.t. the
+# input image, so it cannot backpropagate into the LoRA. Use a PyTorch
+# face-identity encoder instead, in order:
+#   1. FaceNet InceptionResnetV1 (VGGFace2) via facenet-pytorch — true
+#      face-identity embedding, differentiable, 160x160 input in [-1,1].
+#   2. DINOv2-small (transformers) — generic visual embedding of face crop.
+#   3. CLIP ViT-B/32 vision (transformers) — same fallback role.
+# If all fail, training continues diffusion-only and logs it loudly.
+def _face_crop_box(img):
+    """Expanded face box (x0,y0,x1,y1) in a 768 square selfie, or heuristic."""
+    W, H = img.size
+    box = _detect_face_box(img)
+    if box:
+        x, y, w, h = box
+        mx, my = w * 0.32, h * 0.38  # hair, ears, beard, chin
+        x0, y0, x1, y1 = x - mx, y - my, x + w + mx, y + h + my
+    else:
+        x0, y0, x1, y1 = W * 0.20, H * 0.04, W * 0.80, H * 0.66
+    x0, y0 = max(0, int(x0)), max(0, int(y0))
+    x1, y1 = min(W, int(x1)), min(H, int(y1))
+    if x1 - x0 < 80 or y1 - y0 < 80:  # degenerate detection: center crop
+        x0, y0, x1, y1 = int(W * 0.2), int(H * 0.04), int(W * 0.8), int(H * 0.66)
+    return x0, y0, x1, y1
+
+
+def _load_identity_encoder(device):
+    """(name, embed_fn, input_size) or (None, None, None). embed_fn takes a
+    float tensor [B,3,S,S] in [-1,1] and returns L2-normalized embeddings.
+    Encoder weights are frozen; gradients flow to the input image only."""
+    import torch
+    import torch.nn.functional as F
+
+    # 1) FaceNet (face identity)
+    try:
+        try:
+            from facenet_pytorch import InceptionResnetV1
+        except ImportError:
+            print("[identity] installing facenet-pytorch (--no-deps)", flush=True)
+            subprocess.check_call([sys.executable, "-m", "pip", "install", "-q",
+                                   "--no-cache-dir", "--no-deps", "facenet-pytorch"])
+            from facenet_pytorch import InceptionResnetV1
+        model = InceptionResnetV1(pretrained="vggface2", classify=False)
+        model.to(device).eval().requires_grad_(False)
+
+        def embed_facenet(x):
+            # VGGFace2 preprocessing is (px-127.5)/128 ~= x in [-1,1].
+            return F.normalize(model(x.float()).float(), dim=-1)
+
+        print(f"[identity] encoder=facenet-vggface2 device={device}", flush=True)
+        return "facenet-vggface2", embed_facenet, 160
+    except Exception as e:  # noqa: BLE001 - fall through to generic encoders
+        print(f"[identity] facenet unavailable ({e}); trying DINOv2", flush=True)
+
+    # 2) DINOv2-small (generic, face-crop embedding)
+    try:
+        from transformers import AutoModel
+        model = AutoModel.from_pretrained("facebook/dinov2-small")
+        model.to(device).eval().requires_grad_(False)
+        mean = torch.tensor([0.485, 0.456, 0.406], device=device).view(1, 3, 1, 1)
+        std = torch.tensor([0.229, 0.224, 0.225], device=device).view(1, 3, 1, 1)
+
+        def embed_dino(x):
+            px = ((x.float().clamp(-1, 1) + 1) / 2 - mean) / std
+            out = model(pixel_values=px)
+            emb = getattr(out, "pooler_output", None)
+            if emb is None:
+                emb = out.last_hidden_state[:, 0]
+            return F.normalize(emb.float(), dim=-1)
+
+        print(f"[identity] encoder=dinov2-small device={device}", flush=True)
+        return "dinov2-small", embed_dino, 224
+    except Exception as e:  # noqa: BLE001
+        print(f"[identity] dinov2 unavailable ({e}); trying CLIP", flush=True)
+
+    # 3) CLIP ViT-B/32 vision
+    try:
+        from transformers import CLIPVisionModel
+        model = CLIPVisionModel.from_pretrained("openai/clip-vit-base-patch32")
+        model.to(device).eval().requires_grad_(False)
+        mean = torch.tensor([0.48145466, 0.4578275, 0.40821073], device=device).view(1, 3, 1, 1)
+        std = torch.tensor([0.26862954, 0.26130258, 0.27577711], device=device).view(1, 3, 1, 1)
+
+        def embed_clip(x):
+            px = ((x.float().clamp(-1, 1) + 1) / 2 - mean) / std
+            out = model(pixel_values=px)
+            return F.normalize(out.pooler_output.float(), dim=-1)
+
+        print(f"[identity] encoder=clip-vit-b32 device={device}", flush=True)
+        return "clip-vit-b32", embed_clip, 224
+    except Exception as e:  # noqa: BLE001
+        print(f"[identity] ALL encoders unavailable ({e}); diffusion-only", flush=True)
+        return None, None, None
+
+
+def _crop_resize_batch(images, boxes, size):
+    """images [B,3,H,W] in [-1,1], boxes per-item (x0,y0,x1,y1) -> [B,3,size,size].
+    Tensor slicing + interpolate: fully differentiable w.r.t. images."""
+    import torch
+    import torch.nn.functional as F
+    crops = []
+    for i, (x0, y0, x1, y1) in enumerate(boxes):
+        crop = images[i:i + 1, :, y0:y1, x0:x1]
+        crops.append(F.interpolate(crop.float(), size=(size, size),
+                                   mode="bilinear", align_corners=False))
+    return torch.cat(crops).clamp(-1, 1)
+
+
 def train_lora(selfie_paths, out_dir, presentation=None):
     import numpy as np
     import torch
@@ -330,13 +446,39 @@ def train_lora(selfie_paths, out_dir, presentation=None):
     subject = subject_for(presentation)
     prompt = f"a photo of {TRIGGER} {subject}"
     print(f"[identity] presentation={presentation or 'unspecified'} caption={prompt!r}", flush=True)
+    # Identity encoder + VAE decode live on the 2nd T4 when present, so
+    # they never compete with the fp32 UNet for VRAM on cuda:0.
+    id_device = "cuda:1" if torch.cuda.device_count() > 1 else device
+    id_name, id_embed, id_size = (None, None, None)
+    if IDENTITY_LAMBDA > 0:
+        id_name, id_embed, id_size = _load_identity_encoder(id_device)
+    face_boxes = []
+    ref_embeds = None
     with torch.no_grad():
         latents = []
+        ref_crops = []
         for p in selfie_paths:
-            px = torch.from_numpy(np.array(Image.open(p), dtype="float32") / 127.5 - 1.0)
-            px = px.permute(2, 0, 1).unsqueeze(0).to(device, dtype=dtype)
-            latents.append(vae.encode(px).latent_dist.sample() * vae.config.scaling_factor)
+            img = Image.open(p)
+            box = _face_crop_box(img)
+            face_boxes.append(box)
+            px = torch.from_numpy(np.array(img, dtype="float32") / 127.5 - 1.0)
+            px = px.permute(2, 0, 1).unsqueeze(0)
+            if id_embed is not None:
+                ref_crops.append(_crop_resize_batch(px, [box], id_size))
+            latents.append(vae.encode(px.to(device, dtype=dtype)).latent_dist.sample()
+                           * vae.config.scaling_factor)
         latents = torch.cat(latents)
+        print(f"[identity] face_boxes={face_boxes}", flush=True)
+        if id_embed is not None:
+            with torch.autocast("cuda", dtype=torch.float16):
+                ref_embeds = id_embed(torch.cat(ref_crops).to(id_device))
+            # Sanity: self-similarity of distinct selfies should be high
+            # for a face encoder (same person), near 1 on the diagonal.
+            sim = (ref_embeds @ ref_embeds.T).float()
+            off = sim[~torch.eye(len(sim), dtype=torch.bool, device=sim.device)]
+            print(f"[identity] encoder={id_name} lambda={IDENTITY_LAMBDA} "
+                  f"t_max={IDENTITY_T_MAX} ref_selfie_cos_mean={off.mean().item():.3f} "
+                  f"min={off.min().item():.3f}", flush=True)
 
         def encode(text, tok, enc):
             ids = tok(text, padding="max_length", max_length=tok.model_max_length,
@@ -347,7 +489,13 @@ def train_lora(selfie_paths, out_dir, presentation=None):
         emb1, _ = encode(prompt, tokenizer, text_encoder)
         emb2, pooled = encode(prompt, tokenizer_2, text_encoder_2)
         prompt_embeds = torch.cat([emb1, emb2], dim=-1)
-    del vae, text_encoder, text_encoder_2
+    del text_encoder, text_encoder_2
+    if id_embed is not None:
+        vae.to(id_device)  # differentiable decode of predicted x0
+        vae.eval().requires_grad_(False)
+    else:
+        del vae
+        vae = None
     torch.cuda.empty_cache()
 
     unet.to(device).to(torch.float32)  # fp32 master weights; pure fp16 training NaNs
@@ -376,31 +524,67 @@ def train_lora(selfie_paths, out_dir, presentation=None):
     embeds_b = prompt_embeds.repeat(TRAIN_BATCH, 1, 1)
     pooled_b = pooled.repeat(TRAIN_BATCH, 1)
     time_ids_b = time_ids.repeat(TRAIN_BATCH, 1)
+    alphas_cumprod = scheduler.alphas_cumprod.to(device).float()
+    id_cos_history = []
     t0 = time.time()
     for step in range(TRAIN_STEPS):
-        clean = latents[torch.randint(0, n, (TRAIN_BATCH,), device=device)]
+        idx = torch.randint(0, n, (TRAIN_BATCH,), device=device)
+        clean = latents[idx]
         noise = torch.randn_like(clean)
         t = torch.randint(0, scheduler.config.num_train_timesteps, (TRAIN_BATCH,), device=device).long()
         noisy = scheduler.add_noise(clean.float(), noise.float(), t).to(dtype)
         with torch.autocast("cuda", dtype=torch.float16):
             pred = unet(noisy, t, embeds_b.float(),
                         added_cond_kwargs={"text_embeds": pooled_b.float(), "time_ids": time_ids_b.float()}).sample
-        loss = F.mse_loss(pred.float(), noise.float())
+        diff_loss = F.mse_loss(pred.float(), noise.float())
+        loss = diff_loss
+        id_loss_val = cos_val = None
+        if id_embed is not None:
+            mask = t <= IDENTITY_T_MAX
+            if bool(mask.any()):
+                # Predicted clean latent x0_hat from epsilon prediction.
+                ab = alphas_cumprod[t[mask]].view(-1, 1, 1, 1)
+                x0_hat = (noisy.float()[mask]
+                          - torch.sqrt(1 - ab) * pred.float()[mask]) / torch.sqrt(ab)
+                x0_hat = x0_hat.clamp(-1.5, 1.5)
+                # Differentiable VAE decode (frozen VAE, grad to x0_hat
+                # -> pred -> LoRA), face-crop with the SAME box as the
+                # source selfie (x0_hat has the selfie's composition).
+                with torch.autocast("cuda", dtype=torch.float16):
+                    decoded = vae.decode(
+                        (x0_hat / vae.config.scaling_factor).to(id_device, dtype=dtype)
+                    ).sample.float()
+                    boxes = [face_boxes[int(i)] for i in idx[mask].tolist()]
+                    crops = _crop_resize_batch(decoded, boxes, id_size)
+                    emb = id_embed(crops.to(id_device))
+                cos = (emb * ref_embeds[idx[mask].to(id_device)]).sum(dim=-1)
+                id_loss = (1 - cos).mean()
+                loss = diff_loss + IDENTITY_LAMBDA * id_loss
+                id_loss_val, cos_val = id_loss.item(), cos.mean().item()
+                id_cos_history.append(cos_val)
         if not torch.isfinite(loss):
             raise RuntimeError(f"training loss non-finite at step {step}: {loss.item()}")
         loss.backward()
         torch.nn.utils.clip_grad_norm_(params, 1.0)
         opt.step()
         opt.zero_grad(set_to_none=True)
-        if step % 50 == 0:
-            print(f"[train] step {step}/{TRAIN_STEPS} loss {loss.item():.4f}", flush=True)
+        if step % 25 == 0:
+            extra = (f" id_loss {id_loss_val:.4f} id_cos {cos_val:.3f}"
+                     if id_loss_val is not None else " id_loss skipped(t)")
+            print(f"[train] step {step}/{TRAIN_STEPS} loss {loss.item():.4f} "
+                  f"diff {diff_loss.item():.4f}{extra}", flush=True)
+    if id_cos_history:
+        k = min(50, len(id_cos_history) // 2) or 1
+        print(f"[identity] applied_steps={len(id_cos_history)}/{TRAIN_STEPS} "
+              f"cos_first{k}={sum(id_cos_history[:k]) / k:.3f} "
+              f"cos_last{k}={sum(id_cos_history[-k:]) / k:.3f}", flush=True)
     try:
         unet.save_lora_adapter(out_dir, adapter_name=_train_adapter,
                                weight_name=LORA_WEIGHT_NAME)
     except TypeError:
         unet.save_lora_adapter(out_dir, adapter_name=_train_adapter)
     _verify_saved_lora(out_dir, unet=unet)  # fail fast, before generation
-    del unet, opt
+    del unet, opt, vae, id_embed, ref_embeds
     torch.cuda.empty_cache()
     print(f"[train] done steps={TRAIN_STEPS} batch={TRAIN_BATCH} secs={time.time()-t0:.0f}", flush=True)
 
