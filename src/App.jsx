@@ -552,7 +552,7 @@ function OrderStatus({ orderId, onReset }) {
     <div className="status-page">
       <SiteNav user={user} supabase={supabase} />
       <main className="status-card">
-        <h1>{title}</h1>
+        {status === 'ready' ? <div className="green-banner" role="status">✓ {title}</div> : <h1>{title}</h1>}
         {error && <p className="error">{error}</p>}
         {!data && !error && <Loading label={t('loadingOrder')} />}
         {data && (
@@ -561,7 +561,7 @@ function OrderStatus({ orderId, onReset }) {
               <OrderIdChip id={data.order.id || orderId} /></p>
             {pending && <>
               <Loading label="" />
-              <p className="muted">{t('closeBrowser')} · 15–30 min</p>
+              <div className="green-banner green-banner-sm" role="status">{t('closeBrowser')} · 15–30 min</div>
             </>}
             {status === 'failed' && <>
               {refundMsg && <p className="notice-note" role="status">{refundMsg}</p>}
