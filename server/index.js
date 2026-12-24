@@ -1069,23 +1069,38 @@ app.get('/api/admin/tickets', rateLimit(30, 60_000), requireAdmin, async (req, r
   try { res.json({ tickets: await listTickets() }); }
   catch (err) { console.error('[admin/tickets]', err.message); res.status(500).json({ error: 'Could not load tickets.' }); }
 });
+async function setTicketStatus(id, status) {
+  const local = demoTickets.find(t => t.id === id);
+  if (local) local.status = status;
+  if (!supabase) return;
+  const { error } = await supabase.from('support_tickets')
+    .update({ status, updated_at: new Date().toISOString() }).eq('id', id);
+  if (error && isMissingTable(error)) {
+    const log = await supabase.from('generation_logs').insert({ order_id: null,
+      event: 'support_ticket_status', detail: JSON.stringify({ id, status }) });
+    if (log.error) throw log.error;
+  } else if (error) throw error;
+}
 app.patch('/api/admin/tickets/:id', rateLimit(30, 60_000), requireAdmin, async (req, res) => {
   const status = req.body?.status;
   if (!['open', 'closed'].includes(status)) return res.status(400).json({ error: 'Status must be open or closed.' });
-  const local = demoTickets.find(t => t.id === req.params.id);
-  if (local) local.status = status;
   try {
-    if (supabase) {
-      const { error } = await supabase.from('support_tickets')
-        .update({ status, updated_at: new Date().toISOString() }).eq('id', req.params.id);
-      if (error && isMissingTable(error)) {
-        const log = await supabase.from('generation_logs').insert({ order_id: null,
-          event: 'support_ticket_status', detail: JSON.stringify({ id: req.params.id, status }) });
-        if (log.error) throw log.error;
-      } else if (error) throw error;
-    }
+    const all = await listTickets();
+    if (!all.some(t => t.id === req.params.id)) return res.status(404).json({ error: 'Ticket not found.' });
+    await setTicketStatus(req.params.id, status);
     res.json({ ok: true, id: req.params.id, status });
   } catch (err) { console.error('[admin/tickets] patch', err.message); res.status(500).json({ error: 'Could not update ticket.' }); }
+});
+app.patch('/api/support/tickets/:id', rateLimit(30, 60_000), requireAuth, async (req, res) => {
+  const status = req.body?.status;
+  if (!['open', 'closed'].includes(status)) return res.status(400).json({ error: 'Status must be open or closed.' });
+  try {
+    const all = await listTickets();
+    const ticket = all.find(t => t.id === req.params.id && (t.user_id === req.user.id || t.email === req.user.email));
+    if (!ticket) return res.status(404).json({ error: 'Ticket not found.' });
+    await setTicketStatus(req.params.id, status);
+    res.json({ ok: true, id: req.params.id, status });
+  } catch (err) { console.error('[support] patch', err.message); res.status(500).json({ error: 'Could not update ticket.' }); }
 });
 
 app.post('/api/admin/tickets/:id/reply', rateLimit(30, 60_000), requireAdmin, async (req, res) => {

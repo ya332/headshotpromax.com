@@ -425,6 +425,31 @@ const STATUS_COPY = {
   failed: 'Something went wrong during generation — file a support ticket below and we will make it right.',
 };
 
+function OrderIdChip({ id }) {
+  const { t } = useI18n();
+  const [copied, setCopied] = useState(false);
+  if (!id) return null;
+  const short = String(id).slice(0, 8);
+  async function copy() {
+    try { await navigator.clipboard.writeText(String(id)); }
+    catch {
+      const ta = document.createElement('textarea');
+      ta.value = String(id); document.body.appendChild(ta); ta.select();
+      document.execCommand('copy'); ta.remove();
+    }
+    setCopied(true); setTimeout(() => setCopied(false), 2000);
+  }
+  return (
+    <span className="order-id-chip">
+      <span className="muted">{t('orderId')}</span>{' '}
+      <code className="mono" title={String(id)}>#{short}</code>{' '}
+      <button type="button" className="btn btn-ghost order-id-copy" onClick={copy} aria-label={`${t('copy')} ${t('orderId')} ${id}`}>
+        {copied ? t('copied') : t('copy')}
+      </button>
+    </span>
+  );
+}
+
 function OrderStatus({ orderId, onReset }) {
   const { t } = useI18n();
   const { user, supabase } = useAuth();
@@ -466,6 +491,7 @@ function OrderStatus({ orderId, onReset }) {
           <>
             <p className="status-line">{{ready:t('statusReady'),failed:t('statusFailed'),generating:t('statusGenerating')}[status] || STATUS_COPY[status] || status}</p>
             <p className="muted">Order for {data.order.email} · {data.order.style} · {data.order.background} · {data.order.outfit}{data.order.presentation ? ` · ${data.order.presentation}` : ''}{data.order.generation_mode ? ` · ${data.order.generation_mode === 'face_tower' ? 'Face + Head tower' : 'LoRA training'}` : ''}</p>
+            <p><OrderIdChip id={data.order.id || orderId} /></p>
             {['generating', 'paid', 'queued_for_generation'].includes(status) && <><Loading label={t('generating')} /><div className="green-banner" role="status"><strong>{t('closeBrowser')}</strong><span>{t('closeBrowserNote')}</span></div></>}
             {status === 'failed' && <>
               <p className="notice-note" role="status">{t('failedPolicy')}</p>
@@ -695,6 +721,7 @@ function MyCreationsPage() {
               <p className="muted creation-note">
                 {ready ? t('readyNote') : failed ? t('failedNote') : t('generatingNote')}
               </p>
+              <p className="creation-order-id"><OrderIdChip id={o.id} /></p>
             </div>
             <div className="creation-actions">
               <a className="btn btn-primary btn-lg" href={href}>
@@ -719,7 +746,7 @@ function MyCreationsPage() {
 }
 
 
-// Clickable ticket thread: expand, read replies, type a reply, close/reopen (admin).
+// Clickable ticket thread: expand, read replies, type a reply, close/reopen own ticket (admin: any).
 function TicketCard({ ticket, session, isAdmin = false, onChange }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
@@ -749,7 +776,7 @@ function TicketCard({ ticket, session, isAdmin = false, onChange }) {
     if (busy) return; setBusy(true); setErr(''); setMsg('');
     const next = ticket.status === 'open' ? 'closed' : 'open';
     try {
-      await call(`/api/admin/tickets/${ticket.id}`, { method: 'PATCH', body: JSON.stringify({ status: next }) });
+      await call(isAdmin ? `/api/admin/tickets/${ticket.id}` : `/api/support/tickets/${ticket.id}`, { method: 'PATCH', body: JSON.stringify({ status: next }) });
       onChange({ ...ticket, status: next }); setMsg(t('ticketUpdated'));
     } catch (e2) { setErr(e2.message); }
     setBusy(false);
@@ -775,7 +802,7 @@ function TicketCard({ ticket, session, isAdmin = false, onChange }) {
           <textarea rows={3} maxLength={4000} value={reply} onChange={(e) => setReply(e.target.value)} placeholder={t('replyPh')} aria-label={t('reply')} />
           <div className="ticket-actions">
             <button className="btn btn-primary" disabled={busy || !reply.trim()} aria-busy={busy}>{busy ? t('sending') : t('sendReply')}</button>
-            {isAdmin && <button type="button" className="btn btn-ghost" disabled={busy} onClick={toggleStatus}>{ticket.status === 'open' ? t('closeTicket') : t('reopenTicket')}</button>}
+            <button type="button" className="btn btn-ghost" disabled={busy} onClick={toggleStatus}>{ticket.status === 'open' ? t('closeTicket') : t('reopenTicket')}</button>
           </div>
         </form>
         {msg && <p className="green-banner" role="status">{msg}</p>}
