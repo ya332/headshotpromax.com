@@ -350,6 +350,8 @@ input:disabled { opacity: .65; }
 .status-card p { color: var(--muted); }
 .status-line { color: #fff !important; }
 .support-card { max-width: 640px; text-align: left; }
+.support-back { justify-content: flex-start; margin: 0 0 1rem; }
+.support-back .btn { text-decoration: none; }
 .support-card h1, .support-card > p { text-align: center; }
 .ticket-card { text-align: left; }
 .ticket-message { white-space: pre-wrap; color: var(--ink) !important; line-height: 1.6; }

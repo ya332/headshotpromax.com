@@ -469,6 +469,7 @@ function OrderIdChip({ id }) {
 const SUPPORT_TOPICS = [
   { id: 'not_like_me', label: 'topicNotLikeMe', msg: 'msgNotLikeMe' },
   { id: 'generation_failed', label: 'topicFailed', msg: 'msgFailed' },
+  { id: 'taking_too_long', label: 'topicTooLong', msg: 'msgTooLong' },
   { id: 'refund', label: 'topicRefund', msg: 'msgRefund' },
   { id: 'unlock_payment', label: 'topicUnlock', msg: 'msgUnlock' },
   { id: 'other', label: 'topicOther', msg: null },
@@ -477,6 +478,9 @@ function supportHref(orderId, topic) {
   const q = new URLSearchParams();
   if (orderId) q.set('order', orderId);
   if (topic) q.set('topic', topic);
+  // Carry the guest token through so "Back to creation" can reopen the order.
+  const cur = new URLSearchParams(window.location.search);
+  if (orderId && cur.get('order') === orderId && cur.get('token')) q.set('token', cur.get('token'));
   const qs = q.toString();
   return `/support${qs ? `?${qs}` : ''}`;
 }
@@ -546,6 +550,8 @@ function OrderStatus({ orderId, onReset }) {
     wasLocked.current = locked;
   }, [data?.order?.locked, orderId]);
   const pending = ['created', 'checkout_started', 'paid', 'queued_for_generation', 'generating'].includes(status);
+  const ageMin = data?.order?.created_at ? (Date.now() - Date.parse(data.order.created_at)) / 60000 : 0;
+  const tooLong = pending && ageMin > 30;
   const title = status === 'ready' ? t('completed')
     : status === 'failed' ? t('failed') : t('generatingBadge');
   return (
@@ -561,7 +567,7 @@ function OrderStatus({ orderId, onReset }) {
               <OrderIdChip id={data.order.id || orderId} /></p>
             {pending && <>
               <Loading label="" />
-              <div className="green-banner green-banner-sm" role="status">{t('closeBrowser')} · 15–30 min</div>
+              <div className="green-banner green-banner-sm" role="status">{tooLong ? t('topicTooLong') : `${t('closeBrowser')} · 15–30 min`}</div>
             </>}
             {status === 'failed' && <>
               {refundMsg && <p className="notice-note" role="status">{refundMsg}</p>}
@@ -597,7 +603,7 @@ function OrderStatus({ orderId, onReset }) {
               </div>
             )}
             <div className="status-actions">
-              <GetHelpButton orderId={orderId} topic={status === 'failed' ? 'generation_failed' : status === 'ready' ? 'not_like_me' : undefined} />
+              <GetHelpButton orderId={orderId} topic={status === 'failed' ? 'generation_failed' : status === 'ready' ? 'not_like_me' : tooLong ? 'taking_too_long' : undefined} />
             </div>
           </>
         )}
@@ -804,7 +810,7 @@ function MyCreationsPage() {
               <a className="btn btn-primary creation-view" href={href}>
                 {ready ? t('viewHeadshots') : failed ? t('viewDetails') : t('viewStatus')}
               </a>
-              <a className="creation-help-link" href={supportHref(o.id, failed ? 'generation_failed' : ready ? 'not_like_me' : undefined)}>
+              <a className="creation-help-link" href={supportHref(o.id, failed ? 'generation_failed' : ready ? 'not_like_me' : pending && (Date.now() - Date.parse(o.created_at)) > 30 * 60000 ? 'taking_too_long' : undefined)}>
                 🛟 {t('getHelp')}
               </a>
             </div>
@@ -989,6 +995,11 @@ function SupportPage() {
   const [subject, setSubject] = useState(params.get('subject') || (initialTopic ? t(initialTopic.label) : ''));
   const [message, setMessage] = useState(initialTopic?.msg ? t(initialTopic.msg) : '');
   const [orderId, setOrderId] = useState(params.get('order') || '');
+  const backOrderId = params.get('order') || '';
+  const backToken = params.get('token') || '';
+  const creationHref = backOrderId
+    ? `/?order=${encodeURIComponent(backOrderId)}${backToken ? `&token=${encodeURIComponent(backToken)}` : ''}`
+    : '';
   function pickTopic(x) {
     setTopic(x.id);
     setSubject(t(x.label));
@@ -1027,6 +1038,10 @@ function SupportPage() {
     <div className="status-page">
       <SiteNav user={user} supabase={supabase} current="support" />
       <main className="status-card auth-card support-card">
+        <div className="status-actions support-back">
+          {creationHref && <a className="btn btn-primary" href={creationHref}>{t('backToCreation')}</a>}
+          <a className="btn btn-ghost" href="/my">{t('backToMyCreations')}</a>
+        </div>
         <h1>{t('contactSupport')}</h1>
         <p className="muted">{t('supportNote')}</p>
         {sent ? (
