@@ -20,6 +20,7 @@ Deploy: see modal_app/README.md
 import base64
 import io
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -92,6 +93,84 @@ def _negative_for(presentation):
     if presentation == "woman":
         return ", man, male, masculine, different gender presentation"
     return ", different gender presentation"
+
+
+
+ADAPTER_NAME = "hpm"
+LORA_WEIGHT_NAME = "pytorch_lora_weights.safetensors"
+
+def _normalize_lora_keys(state_dict):
+    """Strip pipeline/peft wrapper prefixes from saved LoRA keys.
+
+    Root cause 2026-12-24 (orders 76bae342, 1d2a6ad1): unet.save_lora_adapter
+    writes keys like "down_blocks...to_q.lora_A.weight" (NO "unet." prefix),
+    but pipe.load_lora_weights() filters for prefix "unet." in
+    unet.load_lora_adapter(prefix="unet"), so every key was dropped and it
+    silently loaded zero adapters (present=set()). Fix: load at UNet level
+    with prefix=None and normalized keys; never trust pipeline prefix filter.
+    """
+    out = {}
+    for k, v in state_dict.items():
+        nk = k
+        for p in ("unet.", "transformer.", "base_model.model.", "base_model."):
+            if nk.startswith(p):
+                nk = nk[len(p):]
+        # peft in-model keys carry adapter name: lora_A.<name>.weight -> lora_A.weight
+        nk = re.sub(r"\.(lora_[AB])\.[^.]+\.weight$", r".\1.weight", nk)
+        nk = re.sub(r"\.(lora_[AB])\.[^.]+\.bias$", r".\1.bias", nk)
+        out[nk] = v
+    return out
+
+def _verify_saved_lora(lora_dir, unet=None):
+    """Fail fast right after training: file exists, keys sane, modules match."""
+    files = []
+    for root, _dirs, names in os.walk(lora_dir):
+        for n in names:
+            p = os.path.join(root, n)
+            files.append((os.path.relpath(p, lora_dir), os.path.getsize(p)))
+    print(f"[lora] saved files={files}", flush=True)
+    path = os.path.join(lora_dir, LORA_WEIGHT_NAME)
+    if not os.path.isfile(path) or os.path.getsize(path) == 0:
+        raise RuntimeError(f"LoRA weight file missing/empty: {path} files={files}")
+    from safetensors.torch import load_file
+    sd = _normalize_lora_keys(load_file(path))
+    if not sd or not all("lora_" in k for k in sd):
+        raise RuntimeError(f"LoRA file has bad keys n={len(sd)} sample={list(sd)[:3]}")
+    print(f"[lora] keys={len(sd)} sample={list(sd)[:2]}", flush=True)
+    if unet is not None:
+        modules = dict(unet.named_modules())
+        missing = [k for k in sd
+                   if re.sub(r"\.lora_[AB]\.(weight|bias)$", "", k) not in modules]
+        if missing:
+            raise RuntimeError(f"LoRA keys do not match UNet modules: {missing[:3]}")
+        print(f"[lora] all {len(sd)} keys match UNet modules", flush=True)
+    return sd
+
+def _load_lora_into_pipe(pipe, lora_dir):
+    """Load LoRA at UNet level (prefix=None), assert present, set weight 1.0."""
+    sd = _verify_saved_lora(lora_dir, unet=pipe.unet)
+    errors = []
+    try:
+        pipe.unet.load_lora_adapter(sd, prefix=None, adapter_name=ADAPTER_NAME)
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"unet.load_lora_adapter: {e}")
+        # Fallback: pipeline loader, keys explicitly unet.-prefixed.
+        pipe.load_lora_weights({f"unet.{k}": v for k, v in sd.items()},
+                               adapter_name=ADAPTER_NAME)
+    present = set(getattr(pipe.unet, "peft_config", {}) or {})
+    try:
+        listed = set(pipe.get_list_adapters().get("unet", []))
+    except Exception:
+        listed = set()
+    print(f"[generate] adapters present={present} listed={listed} errors={errors}", flush=True)
+    if ADAPTER_NAME not in present and ADAPTER_NAME not in listed:
+        raise RuntimeError(
+            f"LoRA adapter '{ADAPTER_NAME}' did not load present={present} listed={listed} errors={errors}")
+    if hasattr(pipe, "set_adapters"):
+        pipe.set_adapters([ADAPTER_NAME], adapter_weights=[1.0])
+    elif hasattr(pipe.unet, "set_adapters"):
+        pipe.unet.set_adapters([ADAPTER_NAME], weights=[1.0])
+    return ADAPTER_NAME
 
 
 def _check_secret(header_value: str | None) -> bool:
@@ -197,10 +276,14 @@ def _train_lora(selfie_paths, out_dir, presentation=None):
 
     unet.to(device, dtype=dtype)
     unet.requires_grad_(False)
-    unet.add_adapter(LoraConfig(
-        r=LORA_RANK, lora_alpha=LORA_RANK, init_lora_weights="gaussian",
-        target_modules=["to_k", "to_q", "to_v", "to_out.0"],
-    ))
+    _cfg = LoraConfig(r=LORA_RANK, lora_alpha=LORA_RANK,
+                      init_lora_weights="gaussian",
+                      target_modules=["to_k", "to_q", "to_v", "to_out.0"])
+    try:
+        unet.add_adapter(_cfg, adapter_name=ADAPTER_NAME)
+    except TypeError:
+        unet.add_adapter(_cfg)
+    _train_adapter = ADAPTER_NAME if ADAPTER_NAME in getattr(unet, "peft_config", {}) else "default"
     unet.enable_gradient_checkpointing()
     params = [p for p in unet.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(params, lr=1e-4, betas=(0.9, 0.999), weight_decay=1e-2)
@@ -224,7 +307,12 @@ def _train_lora(selfie_paths, out_dir, presentation=None):
         opt.zero_grad(set_to_none=True)
         if step % 100 == 0:
             print(f"[train] step {step}/{TRAIN_STEPS} loss {loss.item():.4f}", flush=True)
-    unet.save_lora_adapter(out_dir)  # diffusers format, loadable via load_lora_weights
+    try:
+        unet.save_lora_adapter(out_dir, adapter_name=_train_adapter,
+                               weight_name=LORA_WEIGHT_NAME)
+    except TypeError:
+        unet.save_lora_adapter(out_dir, adapter_name=_train_adapter)
+    _verify_saved_lora(out_dir, unet=unet)
     del unet, opt
     torch.cuda.empty_cache()
     print("[train] done", flush=True)
@@ -251,16 +339,7 @@ def _generate(lora_dir, style, background, outfit, pack_size, presentation=None)
             except Exception:
                 pass
             break
-    try:
-        pipe.load_lora_weights(lora_dir, adapter_name="hpm")
-        _adapter = "hpm"
-    except TypeError:
-        pipe.load_lora_weights(lora_dir)
-        _adapter = "default_0"
-    try:
-        pipe.set_adapters([_adapter], adapter_weights=[1.0])
-    except Exception:
-        pass
+    _load_lora_into_pipe(pipe, lora_dir)
     backgrounds = [background] + [b for b in BG_PROMPT if b != background]
     images_b64 = []
     for i in range(pack_size):
