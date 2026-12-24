@@ -1,11 +1,11 @@
 import fs from "node:fs"; import path from "node:path";
 const dist=path.resolve("dist"); const file=path.join(dist,"index.html");
 const guides=[["linkedin-headshot","LinkedIn headshot guide"],["ai-headshot-generator","AI headshot generator guide"],["professional-headshot-from-selfies","Professional headshots from selfies"],["corporate-headshot","Corporate headshot styles"]];
-const html=`<main data-prerender="landing"><header><a href="/">HeadshotProMax</a> <nav><a href="#how">How it works</a> <a href="#styles">Styles</a> <a href="#pricing">Pricing</a> <a href="#faq">FAQ</a> <a href="/support">Support</a></nav></header>
+const html=`<main data-prerender="landing"><header><a class="prerender-logo" href="/">HeadshotProMax</a> <nav><a href="#how">How it works</a> <a href="#styles">Styles</a> <a href="#pricing">Pricing</a> <a href="#faq">FAQ</a> <a href="/support">Support</a></nav></header>
 <section><p>8 AI headshots · $20 · no studio</p><h1>Professional AI headshots without a studio.</h1>
 <p>HeadshotProMax is an AI headshot generator for people who would rather be working. Upload a few selfies from home and get 8 studio-quality professional headshots for LinkedIn, corporate profiles and speaker bios.</p>
 <ul><li>Ready in about 15-30 minutes</li><li>8 headshots for $20, no subscription</li><li>Corporate, LinkedIn, creative and executive styles</li><li>We do not sell your images. Selfies are deleted after generation.</li></ul>
-<p><a href="#start">Create my headshots</a> <a href="#pricing">See pricing</a></p></section>
+<p><a class="prerender-cta" href="#start">Create my headshots</a> <a class="prerender-cta secondary" href="#pricing">See pricing</a></p></section>
 <section id="how"><h2>How the AI headshot generator works</h2><ol><li><h3>Upload selfies</h3><p>Upload 6 to 12 clear, recent selfies in good light.</p></li><li><h3>Pick your look</h3><p>Choose style, background and outfit.</p></li><li><h3>AI generates</h3><p>LoRA training learns your identity, or Face + Head tower preserves your face and generates clothes and background.</p></li><li><h3>Download</h3><p>Download 8 professional headshots from My creations.</p></li></ol></section>
 <section id="styles"><h2>Headshot styles for everyone</h2><p>AI examples of fictional people. Corporate, creative, LinkedIn and executive professional headshot styles.</p>
 <img src="/assets/styles/corporate.jpg?v=2" alt="AI example corporate headshot of a fictional woman in a navy suit" width="480" height="600" loading="lazy"/>

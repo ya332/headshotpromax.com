@@ -1,7 +1,7 @@
 // HeadshotProMax service worker: cache-first for images and hashed static
 // assets so previews/details/My creations don't re-hit the backend.
 // Never caches API JSON, auth, or navigations.
-const VERSION = 'v2'; // v2 purges v1 cache that may hold HTML-as-image
+const VERSION = 'v3'; // v3 purges v1/v2 caches (HTML-as-image, stale assets)
 const IMAGE_CACHE = `hpm-images-${VERSION}`;
 const STATIC_CACHE = `hpm-static-${VERSION}`;
 
@@ -26,6 +26,16 @@ function normalizedKey(url) {
   return u.toString();
 }
 
+// A cached/served response must match its URL kind, else it's the SPA HTML
+// fallback poisoning the cache (broken image / unstyled flash).
+function expectedTypeOk(url, type) {
+  const { pathname } = new URL(url);
+  if (pathname.startsWith('/assets/styles/') || RESULT_RE.test(pathname)) return type.startsWith('image/');
+  if (pathname.endsWith('.js')) return type.includes('javascript');
+  if (pathname.endsWith('.css')) return type.includes('text/css');
+  return !type.startsWith('text/html');
+}
+
 async function cacheFirst(request, cacheName) {
   const cache = await caches.open(cacheName);
   const key = normalizedKey(request.url);
@@ -34,13 +44,12 @@ async function cacheFirst(request, cacheName) {
     // Never serve a cached non-image for an image URL (SPA HTML fallback
     // was once cached as a style JPG); evict and refetch instead.
     const type = hit.headers.get('content-type') || '';
-    if (!request.url.includes('/assets/styles/') && !RESULT_RE.test(new URL(request.url).pathname) || type.startsWith('image/')) return hit;
-    await cache.delete(key);
+    if (expectedTypeOk(request.url, type)) return hit;
+    await cache.delete(key); // poisoned entry (e.g. HTML cached as asset)
   }
   const res = await fetch(request);
   const type = res.headers.get('content-type') || '';
-  const isImageUrl = request.url.includes('/assets/styles/') || RESULT_RE.test(new URL(request.url).pathname);
-  if (res.ok && (!isImageUrl || type.startsWith('image/'))) cache.put(key, res.clone()).catch(() => {});
+  if (res.ok && expectedTypeOk(request.url, type)) cache.put(key, res.clone()).catch(() => {});
   return res;
 }
 
@@ -49,6 +58,12 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') return;
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
+  if (request.mode === 'navigate' || request.destination === 'document') {
+    // HTML: network-first, never cached — stale HTML would point at
+    // deleted hashed JS/CSS and flash unstyled prerender text.
+    event.respondWith(fetch(request));
+    return;
+  }
   if (RESULT_RE.test(url.pathname) || url.pathname.startsWith('/assets/styles/')) {
     event.respondWith(cacheFirst(request, IMAGE_CACHE));
   } else if (url.pathname.startsWith('/assets/')) {
