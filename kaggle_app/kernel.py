@@ -557,33 +557,49 @@ def generate_face_tower(selfie_paths, style, background, outfit, pack_size,
         torch.backends.cuda.enable_math_sdp(False)
     except Exception:
         pass
-    backgrounds = [background] + [b for b in BG_PROMPT if b != background]
+    # Face tower: clean studio backdrop ONLY (user 2026-12-24: background
+    # must be nice, never the selfie room). Cycle studio variants, never
+    # office/outdoor, and regenerate background at full strength.
+    studio = ["warm beige", "studio gray", "soft white"]
+    backgrounds = [background if background in studio else "warm beige"] + \
+        [b for b in studio if b != background]
     subject = subject_for(presentation)
     images_b64 = []
     for i in range(pack_size):
         src = _portrait_canvas(Image.open(selfie_paths[i % len(selfie_paths)]))
         head = _head_ellipse(src)
         # Inpaint mask: white = regenerate (outfit/background), black =
-        # preserve head. Feather so SDXL blends neck/shoulders/background.
+        # preserve head. Small feather only: wide feather leaks the
+        # original room background around the head.
         mask = Image.new("L", src.size, 255)
         ImageDraw.Draw(mask).ellipse(head, fill=0)
-        mask = mask.filter(ImageFilter.GaussianBlur(18))
+        mask = mask.filter(ImageFilter.GaussianBlur(6))
         bg = BG_PROMPT[backgrounds[i % len(backgrounds)]]
         prompt = (
             f"{STYLE_PROMPT.get(style, STYLE_PROMPT['corporate'])} of the same {subject}, "
             f"same gender presentation, wearing a {outfit}, {bg}, "
+            "clean seamless studio background, plain backdrop, "
             "head and shoulders, soft studio lighting, photorealistic, "
             "natural skin texture, sharp focus, 85mm portrait lens")
         out = pipe(prompt=prompt,
-                   negative_prompt=NEGATIVE + negative_for(presentation),
+                   negative_prompt=(NEGATIVE + negative_for(presentation) +
+                                    ", room, interior, bedroom, living room, "
+                                    "furniture, sofa, bed, door, window, "
+                                    "wall decor, cluttered background, "
+                                    "home background, selfie background"),
                    image=src, mask_image=mask, width=768, height=1024,
-                   strength=0.92, guidance_scale=7.0,
+                   strength=1.0, guidance_scale=7.5,
                    num_inference_steps=GEN_STEPS,
                    generator=torch.Generator("cuda").manual_seed(2000 + i)).images[0]
-        # Composite original head back (feathered) = face pixels preserved.
+        # Composite original head back = face pixels preserved. Shrink
+        # ellipse slightly so original room background at ellipse edge
+        # is not pasted back as a halo.
+        hx0, hy0, hx1, hy1 = head
+        mx, my = (hx1 - hx0) * 0.04, (hy1 - hy0) * 0.03
         alpha = Image.new("L", src.size, 0)
-        ImageDraw.Draw(alpha).ellipse(head, fill=255)
-        alpha = alpha.filter(ImageFilter.GaussianBlur(12))
+        ImageDraw.Draw(alpha).ellipse(
+            (hx0 + mx, hy0 + my, hx1 - mx, hy1 - my), fill=255)
+        alpha = alpha.filter(ImageFilter.GaussianBlur(8))
         out = Image.composite(src, out.convert("RGB"), alpha)
         buf = io.BytesIO()
         out.save(buf, "JPEG", quality=92)
