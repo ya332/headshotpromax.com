@@ -415,6 +415,16 @@ export default function App() {
           </ul>
           <a className="btn btn-primary btn-lg btn-block" href="#start">{t('getMine')}</a>
         </div>
+        <div className="compare-card">
+          <h3>{t('cmpTitle')}</h3>
+          <div className="compare-grid" role="table" aria-label={t('cmpTitle')}>
+            <div className="compare-head" role="row"><span role="columnheader" /><span role="columnheader">{t('cmpStudio')}</span><span role="columnheader" className="compare-us">{t('cmpUs')}</span></div>
+            {[['cmpCost','cmpStudioCost','cmpUsCost'],['cmpTime','cmpStudioTime','cmpUsTime'],['cmpPhotos','cmpStudioPhotos','cmpUsPhotos']].map(([a,b,c]) => (
+              <div className="compare-row" role="row" key={a}><span role="rowheader">{t(a)}</span><span role="cell">{t(b)}</span><span role="cell" className="compare-us">{t(c)}</span></div>
+            ))}
+          </div>
+          <p className="muted compare-note">{t('cmpNote')}</p>
+        </div>
       </section>
 
       <section id="faq" className="section">

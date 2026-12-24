@@ -466,3 +466,21 @@ input:disabled { opacity: .65; }
 .topic-chip.selected { background:linear-gradient(135deg,#f59e0b,#f97316); color:#111827; border-color:transparent; }
 
 .cached-img-placeholder { display: block; width: 100%; height: 100%; min-height: 120px; aspect-ratio: 4/5; background: var(--surface-muted, #1e293b); border-radius: inherit; }
+
+/* Global top loading bar: fixed over the top edge of the sticky nav */
+.top-loading-bar{position:fixed;top:0;left:0;right:0;height:3px;z-index:9999;pointer-events:none;background:transparent}
+.top-loading-bar span{display:block;height:100%;width:0;border-radius:0 999px 999px 0;background:linear-gradient(90deg,#0284c7,#7c3aed,#f59e0b);box-shadow:0 0 10px rgba(124,58,237,.85),0 1px 6px rgba(2,132,199,.7);transition:width .22s ease}
+.top-loading-bar.completing{opacity:0;transition:opacity .3s ease .05s}
+@media (prefers-reduced-motion:reduce){.top-loading-bar span{transition:none}}
+
+/* Pricing comparison: studio vs HeadshotProMax */
+.compare-card{max-width:880px;margin:2rem auto 0;background:var(--card,#fff);border:1px solid var(--border);border-radius:var(--radius,20px);padding:clamp(1.25rem,3vw,2rem);box-shadow:var(--shadow-sm)}
+.compare-card h3{text-align:center;margin:0 0 1.25rem;font-size:1.35rem}
+.compare-grid{display:grid;gap:.5rem}
+.compare-head,.compare-row{display:grid;grid-template-columns:110px 1fr 1fr;gap:.75rem;align-items:start;padding:.8rem 1rem;border-radius:14px}
+.compare-head{font-weight:800}
+.compare-row{background:rgba(148,163,184,.10)}
+.compare-row span:first-child{font-weight:800}
+.compare-us{font-weight:700}
+.compare-note{font-size:.85rem;line-height:1.55;margin:1rem 0 0}
+@media (max-width:640px){.compare-head,.compare-row{grid-template-columns:1fr;gap:.3rem}.compare-head span:first-child{display:none}}
