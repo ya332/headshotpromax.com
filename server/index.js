@@ -36,7 +36,8 @@ const cloudflareReady = Boolean(process.env.CLOUDFLARE_ACCOUNT_ID && process.env
 const modalReady = Boolean(process.env.MODAL_ENDPOINT_URL && process.env.MODAL_WEBHOOK_SECRET);
 // Kaggle LoRA pipeline (kaggle_app/): free T4 GPU kernels pushed per order
 // via the Kaggle API. Preferred after Modal, before Cloudflare fallback.
-const kaggleReady = Boolean(process.env.KAGGLE_USERNAME && process.env.KAGGLE_KEY &&
+const kaggleReady = Boolean(process.env.KAGGLE_USERNAME &&
+  (process.env.KAGGLE_API_TOKEN || process.env.KAGGLE_KEY) &&
   (process.env.KAGGLE_WEBHOOK_SECRET || process.env.MODAL_WEBHOOK_SECRET));
 const generationReady = modalReady || kaggleReady || cloudflareReady;
 const generationProvider = modalReady ? 'modal' : kaggleReady ? 'kaggle' : cloudflareReady ? 'cloudflare' : 'none';
@@ -395,10 +396,12 @@ async function triggerKaggleGeneration(order) {
   });
   const slugName = `hpm-${order.id.replace(/-/g, '').slice(0, 12)}`;
   const slug = `${process.env.KAGGLE_USERNAME}/${slugName}`;
-  const auth = Buffer.from(`${process.env.KAGGLE_USERNAME}:${process.env.KAGGLE_KEY}`).toString('base64');
+  const authHeader = process.env.KAGGLE_API_TOKEN
+    ? `Bearer ${process.env.KAGGLE_API_TOKEN}`
+    : `Basic ${Buffer.from(`${process.env.KAGGLE_USERNAME}:${process.env.KAGGLE_KEY}`).toString('base64')}`;
   const res = await fetch('https://www.kaggle.com/api/v1/kernels/push', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Basic ${auth}` },
+    headers: { 'Content-Type': 'application/json', Authorization: authHeader },
     body: JSON.stringify({
       slug, newTitle: slugName, text: source, language: 'python',
       kernelType: 'script', isPrivate: true, enableGpu: true,
