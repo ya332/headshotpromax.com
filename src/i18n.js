@@ -51,6 +51,7 @@ export function useI18n() {
 
 const STRINGS = {
 en: {
+  guestEmail:'Email for delivery *',guestNote:'No account needed: first headshot free, unlock the other 7 for $20. We email your private link.',guestGenerate:'Generate my free preview',errEmail:'Enter a valid email for delivery.',freePreview:'🎉 Your first headshot is free!',unlockNote:'The other 7 are blurred — unlock them all for $20, no subscription.',unlockBtn:'Unlock 7 headshots — $20',locked:'Locked',freeDownload:'Download free',
   how:'How it works',styles:'Styles',pricing:'Pricing',faq:'FAQ',home:'Home',my:'My creations',login:'Log in',logout:'Log out',support:'Support',create:'Create',language:'Language',
   eyebrow:'8 AI headshots · $20 · No studio',heroTitle:'Professional headshots without a studio.',heroSub:"The AI headshot generator for people who'd rather be working.",
   heroBody:'Upload a few selfies from home and get 8 studio-quality headshots for LinkedIn, your company page, or your next big role.',
@@ -94,6 +95,7 @@ en: {
   notFound:'Page not found',notFoundNote:"That link doesn't exist — but your headshots might.",privacyTitle:'Privacy Policy',termsTitle:'Terms of Service',
 },
 tr: {
+  guestEmail:'Teslimat e-postası *',guestNote:'Hesap gerekmez: ilk portre ücretsiz, diğer 7 portreyi $20 ile açın. Özel bağlantınızı e-postayla göndeririz.',guestGenerate:'Ücretsiz önizlememi üret',errEmail:'Teslimat için geçerli e-posta girin.',freePreview:'🎉 İlk portreniz ücretsiz!',unlockNote:'Diğer 7 portre bulanık — hepsini $20 ile açın, abonelik yok.',unlockBtn:'7 portreyi aç — $20',locked:'Kilitli',freeDownload:'Ücretsiz indir',
   how:'Nasıl çalışır',styles:'Stiller',pricing:'Fiyat',faq:'SSS',home:'Ana sayfa',my:'Oluşturduklarım',login:'Giriş yap',logout:'Çıkış yap',support:'Destek',create:'Oluştur',language:'Dil',
   eyebrow:'8 yapay zekâ portresi · $20 · Stüdyosuz',heroTitle:'Stüdyosuz profesyonel portreler.',heroSub:'Çalışmayı tercih edenler için yapay zekâ portre üreteci.',
   heroBody:'Evden birkaç selfie yükleyin, LinkedIn ve iş sayfanız için 8 stüdyo kalitesinde portre alın.',
@@ -137,6 +139,7 @@ tr: {
   notFound:'Sayfa bulunamadı',notFoundNote:'Bu bağlantı yok — ama portreleriniz olabilir.',privacyTitle:'Gizlilik Politikası',termsTitle:'Kullanım Şartları',
 },
 es: {
+  guestEmail:'Correo para entrega *',guestNote:'Sin cuenta: primer retrato gratis, desbloquea los otros 7 por $20. Enviamos tu enlace privado.',guestGenerate:'Generar mi vista previa gratis',errEmail:'Ingresa un correo válido para entrega.',freePreview:'🎉 ¡Tu primer retrato es gratis!',unlockNote:'Los otros 7 están borrosos: desbloquéalos por $20, sin suscripción.',unlockBtn:'Desbloquear 7 retratos — $20',locked:'Bloqueado',freeDownload:'Descargar gratis',
   how:'Cómo funciona',styles:'Estilos',pricing:'Precio',faq:'Preguntas',home:'Inicio',my:'Mis creaciones',login:'Iniciar sesión',logout:'Cerrar sesión',support:'Soporte',create:'Crear',language:'Idioma',
   eyebrow:'8 retratos IA · $20 · Sin estudio',heroTitle:'Retratos profesionales sin estudio.',heroSub:'El generador de retratos IA para quienes prefieren trabajar.',
   heroBody:'Sube algunas selfies desde casa y obtén 8 retratos de calidad de estudio para LinkedIn y tu página de empresa.',
@@ -180,6 +183,7 @@ es: {
   notFound:'Página no encontrada',notFoundNote:'Ese enlace no existe — pero tus retratos quizá sí.',privacyTitle:'Política de privacidad',termsTitle:'Términos de servicio',
 },
 fr: {
+  guestEmail:'E-mail de livraison *',guestNote:'Sans compte : premier portrait gratuit, débloquez les 7 autres pour 20 $. Lien privé par e-mail.',guestGenerate:'Générer mon aperçu gratuit',errEmail:'Entrez un e-mail de livraison valide.',freePreview:'🎉 Votre premier portrait est gratuit !',unlockNote:'Les 7 autres sont flous — débloquez-les pour 20 $, sans abonnement.',unlockBtn:'Débloquer 7 portraits — 20 $',locked:'Verrouillé',freeDownload:'Télécharger gratuitement',
   how:'Comment ça marche',styles:'Styles',pricing:'Tarif',faq:'FAQ',home:'Accueil',my:'Mes créations',login:'Se connecter',logout:'Se déconnecter',support:'Support',create:'Créer',language:'Langue',
   eyebrow:'8 portraits IA · 20 $ · Sans studio',heroTitle:'Portraits professionnels sans studio.',heroSub:'Le générateur de portraits IA pour ceux qui préfèrent travailler.',
   heroBody:'Téléversez quelques selfies depuis chez vous et obtenez 8 portraits qualité studio pour LinkedIn et votre page entreprise.',
@@ -223,6 +227,7 @@ fr: {
   notFound:'Page introuvable',notFoundNote:'Ce lien n\'existe pas — mais vos portraits peut-être.',privacyTitle:'Politique de confidentialité',termsTitle:"Conditions d'utilisation",
 },
 de: {
+  guestEmail:'E-Mail für Zustellung *',guestNote:'Kein Konto nötig: erstes Porträt gratis, 7 weitere für $20 freischalten. Privater Link per E-Mail.',guestGenerate:'Kostenlose Vorschau generieren',errEmail:'Gültige E-Mail für Zustellung eingeben.',freePreview:'🎉 Dein erstes Porträt ist gratis!',unlockNote:'Die anderen 7 sind verschwommen — alle für $20 freischalten, kein Abo.',unlockBtn:'7 Porträts freischalten — $20',locked:'Gesperrt',freeDownload:'Gratis herunterladen',
   how:'So funktioniert es',styles:'Stile',pricing:'Preis',faq:'FAQ',home:'Start',my:'Meine Kreationen',login:'Anmelden',logout:'Abmelden',support:'Support',create:'Erstellen',language:'Sprache',
   eyebrow:'8 KI-Porträts · $20 · Kein Studio',heroTitle:'Professionelle Porträts ohne Studio.',heroSub:'Der KI-Porträtgenerator für Menschen, die lieber arbeiten.',
   heroBody:'Lade ein paar Selfies von zu Hause hoch und erhalte 8 Porträts in Studioqualität für LinkedIn und deine Firmenseite.',

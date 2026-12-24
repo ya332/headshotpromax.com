@@ -144,6 +144,7 @@ export default function App() {
   const [presentation, setPresentation] = useState(''); // required, no default assumption
   const [generationMode, setGenerationMode] = useState('lora');
   const [legalAccepted, setLegalAccepted] = useState(false);
+  const [guestEmail, setGuestEmail] = useState('');
   const { session, user, supabase } = useAuth();
   const [phase, setPhase] = useState(''); // '' | 'creating' | 'uploading' | 'checkout'
   const [uploadPct, setUploadPct] = useState(0);
@@ -195,15 +196,15 @@ export default function App() {
     if (files.length < 3) return setError(t('errMin'));
     if (!presentation) return setError(t('errPresent'));
     if (!legalAccepted) return setError(t('errLegal'));
-    if (!user) { await saveDraft({ files, style, background, outfit, presentation, generationMode }); window.location.href = '/login?next=/#start'; return; }
+    if (!user && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(guestEmail.trim())) return setError(t('errEmail'));
     setPhase('creating');
     try {
-      const orderRes = await fetch('/api/orders', {
+      const orderRes = await fetch(user ? '/api/orders' : '/api/guest/orders', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...(await authHeaders(session)) },
-        body: JSON.stringify({ style, background, outfit, presentation, generation_mode: generationMode, legal_accepted: true, legal_version: '2026-12-24' }),
+        body: JSON.stringify({ ...(user ? {} : { email: guestEmail.trim() }), style, background, outfit, presentation, generation_mode: generationMode, legal_accepted: true, legal_version: '2026-12-24' }),
       });
-      const { order, error: orderError } = await orderRes.json();
+      const { order, token: guestToken, error: orderError } = await orderRes.json();
       if (!orderRes.ok) throw new Error(orderError || 'Could not create order.');
 
       setPhase('uploading'); setUploadPct(0);
@@ -224,7 +225,7 @@ export default function App() {
       await clearDraft(); setDraftRestored(false);
 
       setPhase('checkout');
-      const coRes = await fetch(`/api/orders/${order.id}/checkout`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(await authHeaders(session)) }, body: '{}' });
+      const coRes = await fetch(`/api/orders/${order.id}/checkout`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(await authHeaders(session)) }, body: JSON.stringify(guestToken ? { token: guestToken } : {}) });
       const { url, error: coError } = await coRes.json();
       if (!coRes.ok || !url) throw new Error(coError || 'Could not start checkout.');
       window.location.href = url;
@@ -365,7 +366,9 @@ export default function App() {
           </div>
 
           {draftRestored && files.length > 0 && <p className="notice-note" role="status">{t('restored',{n:files.length})}</p>}
-          {!user && <p className="notice-note">{t('loginNote')}{files.length > 0 ? t('loginNotePhotos') : ''} <a className="link" href="/login?next=/#start" onClick={() => saveDraft({ files, style, background, outfit, presentation, generationMode })}>{t('login')}</a> · <a className="link" href="/login?mode=signup&next=/#start" onClick={() => saveDraft({ files, style, background, outfit, presentation, generationMode })}>{t('createAccount')}</a></p>}
+          {!user && <div className="options-grid"><label>{t('guestEmail')}<input type="email" required autoComplete="email" value={guestEmail} disabled={busy} onChange={(e) => setGuestEmail(e.target.value)} placeholder="you@example.com" /></label></div>}
+          {!user && <p className="notice-note">{t('guestNote')} <a className="link" href="/login?next=/#start" onClick={() => saveDraft({ files, style, background, outfit, presentation, generationMode })}>{t('login')}</a></p>}
+          {false && <p className="notice-note">{t('loginNote')}{files.length > 0 ? t('loginNotePhotos') : ''} <a className="link" href="/login?next=/#start" onClick={() => saveDraft({ files, style, background, outfit, presentation, generationMode })}>{t('login')}</a> · <a className="link" href="/login?mode=signup&next=/#start" onClick={() => saveDraft({ files, style, background, outfit, presentation, generationMode })}>{t('createAccount')}</a></p>}
           <label className="legal-check">
             <input type="checkbox" checked={legalAccepted} disabled={busy} onChange={(e) => setLegalAccepted(e.target.checked)} />
             <span>{t('agreePre')}<a className="link" href="/terms" target="_blank" rel="noreferrer">{t('agreeTerms')}</a>{t('agreeMid')}<a className="link" href="/privacy" target="_blank" rel="noreferrer">{t('agreePrivacy')}</a>{t('agreePost')}</span>
@@ -373,7 +376,7 @@ export default function App() {
           {error && <p className="error">{error}</p>}
           <button className="btn btn-primary btn-lg btn-block" disabled={busy} aria-busy={busy} onClick={startCheckout}>
             {busy && <span className="btn-spinner" aria-hidden="true" />}
-            <span role="status">{phase === 'creating' ? t('creating') : phase === 'uploading' ? t('uploading',{n:files.length}) : phase === 'checkout' ? t('checkout') : user ? t('continueCheckout') : t('loginContinue')}</span>
+            <span role="status">{phase === 'creating' ? t('creating') : phase === 'uploading' ? t('uploading',{n:files.length}) : phase === 'checkout' ? t('checkout') : user ? t('continueCheckout') : t('guestGenerate')}</span>
           </button>
           {busy && <Loading compact label={phase === 'creating' ? t('creatingOrder') : phase === 'uploading' ? t('uploading',{n:files.length}) : t('checkout')}
             progress={phase === 'creating' ? 12 : phase === 'uploading' ? 15 + uploadPct * 0.7 : 92} />}
@@ -462,7 +465,8 @@ function OrderStatus({ orderId, onReset }) {
     let stop = false;
     async function poll() {
       try {
-        const res = await fetch(`/api/orders/${orderId}`);
+        const token = new URLSearchParams(window.location.search).get('token') || '';
+        const res = await fetch(`/api/orders/${orderId}${token ? `?token=${encodeURIComponent(token)}` : ''}`);
         const json = await res.json();
         if (!res.ok) throw new Error(json.error || 'Order not found.');
         if (!stop) setData(json);
@@ -510,12 +514,24 @@ function OrderStatus({ orderId, onReset }) {
             {data.results?.length > 0 && imgsLoaded < data.results.length && (
               <Loading compact label={t('loadingHeadshots')} progress={(imgsLoaded / data.results.length) * 100} />
             )}
+            {data.order.locked && data.results?.length > 0 && (
+              <div className="green-banner" role="status"><strong>{t('freePreview')}</strong><span>{t('unlockNote')}</span>
+                <button className="btn btn-primary btn-lg" onClick={async () => {
+                  const token = new URLSearchParams(window.location.search).get('token') || '';
+                  const r = await fetch(`/api/orders/${orderId}/unlock`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token }) });
+                  const j = await r.json().catch(() => ({}));
+                  if (j.url) window.location.href = j.url; else setError(j.error || 'Could not start checkout.');
+                }}>{t('unlockBtn')}</button>
+              </div>
+            )}
             {data.results?.length > 0 && (
               <div className="gallery">
                 {data.results.map((r, i) => (
                   <figure key={r.path}>
                     <img src={r.url} alt={`Generated headshot ${i + 1}`} onLoad={() => setImgsLoaded((n) => n + 1)} onError={() => setImgsLoaded((n) => n + 1)} />
-                    <a className="btn btn-primary" href={r.url} download={`headshot-${i + 1}.png`}>{t('download')}</a>
+                    {r.locked
+                      ? <span className="btn btn-ghost" aria-disabled="true">🔒 {t('locked')}</span>
+                      : <a className="btn btn-primary" href={r.url} download={`headshot-${i + 1}.png`}>{i === 0 && data.order.guest ? t('freeDownload') : t('download')}</a>}
                   </figure>
                 ))}
               </div>

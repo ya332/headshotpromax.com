@@ -133,6 +133,24 @@ async function logEvent(orderId, event, detail = '') {
   } catch (e) { console.error('[log] insert failed', e.message); }
 }
 const polling = new Set();
+// Guest access token: deterministic HMAC of order id (no token stored).
+const GUEST_SECRET = process.env.GUEST_ACCESS_SECRET || process.env.KAGGLE_WEBHOOK_SECRET || process.env.SUPABASE_SERVICE_ROLE_KEY || 'dev-guest-secret';
+export const guestToken = (orderId) => crypto.createHmac('sha256', GUEST_SECRET).update(`guest:${orderId}`).digest('base64url');
+export const validGuestToken = (orderId, token) => {
+  if (!token || typeof token !== 'string') return false;
+  const a = Buffer.from(guestToken(orderId)); const b = Buffer.from(token);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+};
+export const isLockedGuest = (order) => Boolean(order?.guest && !order?.unlocked);
+async function sendGuestEmail(order, subject, text) {
+  if (!process.env.RESEND_API_KEY || !process.env.EMAIL_FROM) return false;
+  try {
+    const r = await fetch('https://api.resend.com/emails', { method:'POST',
+      headers:{Authorization:`Bearer ${process.env.RESEND_API_KEY}`,'Content-Type':'application/json'},
+      body: JSON.stringify({ from: process.env.EMAIL_FROM, to: order.email, subject, text }) });
+    return r.ok;
+  } catch { return false; }
+}
 async function sendReadyEmail(order) {
   if (!process.env.RESEND_API_KEY || !process.env.EMAIL_FROM || order._emailed) return;
   try {
@@ -140,7 +158,7 @@ async function sendReadyEmail(order) {
       headers:{Authorization:`Bearer ${process.env.RESEND_API_KEY}`,'Content-Type':'application/json'},
       body: JSON.stringify({ from: process.env.EMAIL_FROM, to: order.email,
         subject: 'Your HeadshotProMax headshots are ready',
-        text: `Your headshots are ready. Download them here: ${APP_URL}/?order=${order.id}` }) });
+        text: `Your headshots are ready. View them here: ${APP_URL}/?order=${order.id}${order.guest ? `&token=${guestToken(order.id)}` : ''}` }) });
     if (r.ok) order._emailed = true; else console.error('[email]', r.status, await r.text());
   } catch(e){ console.error('[email]', e); }
 }
@@ -175,6 +193,7 @@ function hydrateOrder(row) {
     selfies_deleted_at: meta.selfies_deleted_at || null,
     refund_status: meta.refund_status || null,
     refund_requested_at: meta.refund_requested_at || null,
+    guest: Boolean(meta.guest), unlocked: Boolean(meta.unlocked), unlock_kind: meta.unlock_kind || null,
     status: meta.app_status || row.status };
 }
 function toDbOrder(order) {
@@ -185,7 +204,7 @@ function toDbOrder(order) {
   delete payload.kaggle_kernel;
   delete payload.presentation; // metadata only; live table has no such column
   delete payload.generation_mode; // metadata only
-  delete payload.legal_accepted_at; delete payload.legal_version; delete payload.selfies_deleted_at; delete payload.refund_status; delete payload.refund_requested_at;
+  delete payload.legal_accepted_at; delete payload.legal_version; delete payload.selfies_deleted_at; delete payload.refund_status; delete payload.refund_requested_at; delete payload.guest; delete payload.unlocked; delete payload.unlock_kind;
   payload.metadata = { ...(order.metadata || {}),
     style: order.style, background: order.background, outfit: order.outfit,
     ...(order.presentation ? { presentation: order.presentation } : {}),
@@ -199,6 +218,8 @@ function toDbOrder(order) {
     ...(order.selfies_deleted_at ? { selfies_deleted_at: order.selfies_deleted_at } : {}),
     ...(order.refund_status ? { refund_status: order.refund_status } : {}),
     ...(order.refund_requested_at ? { refund_requested_at: order.refund_requested_at } : {}),
+    ...(order.guest ? { guest: true } : {}), ...(order.unlocked ? { unlocked: true } : {}),
+    ...(order.unlock_kind ? { unlock_kind: order.unlock_kind } : {}),
     app_status: order.status };
   // Normalize any legacy bare marker to a per-order unique value.
   if (['admin', 'demo', 'promo'].includes(payload.stripe_session_id)) {
@@ -619,6 +640,13 @@ app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), async
           return res.json({ received: true });
         }
         // Idempotent: a webhook retry must not downgrade generating/ready.
+        if (session.metadata?.unlock === '1') {
+          await logEvent(orderId, 'unlocked', `Stripe unlock completed, ${session.amount_total ?? PRICE_CENTS} cents`);
+          const unlocked = await updateOrder(orderId, { unlocked: true, unlock_kind: 'stripe', amount_cents: PRICE_CENTS, stripe_session_id: session.id,
+            status: ['generating','ready','failed'].includes(existing.status) ? existing.status : 'paid' });
+          if (unlocked && !['generating','ready','failed'].includes(existing.status)) await triggerGeneration(unlocked);
+          return res.json({ received: true });
+        }
         if (['generating','ready'].includes(existing.status)) return res.json({ received: true });
         await logEvent(orderId, 'paid', `Stripe checkout completed, ${session.amount_total ?? existing.amount_cents} cents`);
         const order = await updateOrder(orderId, { status: 'paid', stripe_session_id: session.id });
@@ -715,6 +743,47 @@ app.post('/api/orders', rateLimit(10, 60_000), requireAuth, async (req, res) => 
   }
 });
 
+// Guest funnel: no login, email for delivery, 1 free preview + blurred rest.
+const guestBuckets = new Map();
+function guestAbuseCheck(req, email) {
+  const day = 24*60*60*1000, now = Date.now();
+  for (const key of [`email:${email}`, `ip:${req.ip}`]) {
+    const hits = (guestBuckets.get(key) || []).filter((t) => now - t < day);
+    if (hits.length >= 3) return false;
+    hits.push(now); guestBuckets.set(key, hits);
+  }
+  return true;
+}
+app.post('/api/guest/orders', rateLimit(5, 60_000), async (req, res) => {
+  const { email: rawEmail, style = 'corporate', background = 'studio gray', outfit = 'business suit', presentation, generation_mode = 'lora', generationMode, legal_accepted, legal_version } = req.body || {};
+  const mode = generationMode || generation_mode;
+  const email = String(rawEmail || '').trim().toLowerCase();
+  if (!email || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ error: 'A valid email for delivery is required.' });
+  if (!ALLOWED.style.includes(style) || !ALLOWED.background.includes(background) || !ALLOWED.outfit.includes(outfit)) return res.status(400).json({ error: 'Invalid style, background or outfit.' });
+  if (!ALLOWED.presentation.includes(presentation)) return res.status(400).json({ error: 'Please select how you present: man, woman, or non-binary.' });
+  if (legal_accepted !== true) return res.status(400).json({ error: 'Please agree to the Terms of Service and Privacy Policy before generating.' });
+  if (!ALLOWED.generation_mode.includes(mode)) return res.status(400).json({ error: 'Please choose a generation mode: LoRA training or Face + Head tower.' });
+  if (!guestAbuseCheck(req, email)) return res.status(429).json({ error: 'Free preview limit reached for today. Please log in or try again tomorrow.' });
+  if (supabase) {
+    const since = new Date(Date.now() - 24*60*60*1000).toISOString();
+    const { count } = await supabase.from('orders').select('id', { count: 'exact', head: true }).eq('email', email).gte('created_at', since);
+    if ((count || 0) >= 3) return res.status(429).json({ error: 'Free preview limit reached for this email today.' });
+  }
+  const order = { id: crypto.randomUUID(), email, user_id: null, guest: true, unlocked: false,
+    style, background, outfit, presentation, generation_mode: mode,
+    legal_accepted_at: new Date().toISOString(), legal_version: String(legal_version || LEGAL_VERSION).slice(0,32),
+    status: 'created', amount_cents: PRICE_CENTS, created_at: new Date().toISOString(), updated_at: new Date().toISOString() };
+  try {
+    await saveOrder(order);
+    await logEvent(order.id, 'guest_order_created', `${maskEmail(email)} ${style}/${background}/${outfit}/${presentation}/mode=${mode}`);
+    const token = guestToken(order.id);
+    const accessUrl = `${APP_URL}/?order=${order.id}&token=${token}`;
+    await sendGuestEmail(order, 'Your HeadshotProMax free preview link',
+      `We are generating your headshots. Your first headshot is free; unlock the remaining 7 for $20. Keep this private link to view them: ${accessUrl}`);
+    res.status(201).json({ order: { ...order, email: maskEmail(order.email) }, token, accessUrl });
+  } catch (err) { console.error('[guest] create failed', err.message); res.status(500).json({ error: 'Could not create order.' }); }
+});
+
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 10 * 1024 * 1024, files: 12, fields: 5 },
@@ -767,6 +836,16 @@ app.post('/api/orders/:id/checkout', rateLimit(5, 60_000), optionalAuth, async (
   }
   if (['paid', 'generating', 'ready'].includes(order.status)) {
     return res.status(409).json({ error: 'This order has already been paid.' });
+  }
+  if (order.guest && !order.unlocked) {
+    // Guest free preview: generate now, first result free, rest blurred.
+    if (!validGuestToken(order.id, req.body?.token || req.query.token)) return res.status(403).json({ error: 'Invalid guest access link.' });
+    try {
+      await logEvent(order.id, 'guest_preview_started', 'Guest free preview generation');
+      const started = await updateOrder(order.id, { status: 'paid', amount_cents: PRICE_CENTS, checkout_kind: 'guest_preview', stripe_session_id: `guest:${order.id}` });
+      triggerGeneration(started).catch(async (err) => { await updateOrder(order.id, { status: 'queued_for_generation', error: String(err.message || err) }).catch(() => {}); });
+      return res.json({ url: `${APP_URL}/?order=${order.id}&token=${guestToken(order.id)}`, guestPreview: true });
+    } catch (err) { console.error('[guest] preview failed', err); return res.status(500).json({ error: 'Could not start generation.' }); }
   }
   const isAdmin = (req.user?.email || '').trim().toLowerCase() === ADMIN_EMAIL;
   if (isAdmin) {
@@ -823,6 +902,48 @@ app.post('/api/orders/:id/checkout', rateLimit(5, 60_000), optionalAuth, async (
   }
 });
 
+app.post('/api/orders/:id/unlock', rateLimit(5, 60_000), optionalAuth, async (req, res) => {
+  const order = await getOrder(req.params.id);
+  if (!order) return res.status(404).json({ error: 'Order not found.' });
+  if (!order.guest) return res.status(409).json({ error: 'This order is not a guest preview.' });
+  if (order.unlocked) return res.json({ ok: true, unlocked: true, url: `${APP_URL}/?order=${order.id}&token=${guestToken(order.id)}` });
+  const isAdmin = (req.user?.email || '').trim().toLowerCase() === ADMIN_EMAIL;
+  if (!isAdmin && !validGuestToken(order.id, req.body?.token || req.query.token)) return res.status(403).json({ error: 'Invalid guest access link.' });
+  if (isAdmin || !stripe) {
+    // Demo/admin unlock until Stripe keys are configured.
+    await updateOrder(order.id, { unlocked: true, unlock_kind: isAdmin ? 'admin' : 'demo' });
+    await logEvent(order.id, 'unlocked', isAdmin ? 'Admin unlock' : 'Demo unlock (Stripe unconfigured)');
+    return res.json({ ok: true, unlocked: true, demoMode: !stripe && !isAdmin, url: `${APP_URL}/?order=${order.id}&token=${guestToken(order.id)}&unlocked=1` });
+  }
+  try {
+    const session = await stripe.checkout.sessions.create({ mode: 'payment', customer_email: order.email,
+      line_items: [{ quantity: 1, price_data: { currency: 'usd', unit_amount: PRICE_CENTS,
+        product_data: { name: 'HeadshotProMax — Unlock 7 Headshots', description: 'Unlock the remaining 7 AI headshots from your free preview pack' } } }],
+      metadata: { order_id: order.id, unlock: '1' },
+      success_url: `${APP_URL}/?order=${order.id}&token=${guestToken(order.id)}&unlocked=1`,
+      cancel_url: `${APP_URL}/?order=${order.id}&token=${guestToken(order.id)}&canceled=1` });
+    await logEvent(order.id, 'unlock_checkout_started', `Stripe session created, ${PRICE_CENTS} cents`);
+    res.json({ url: session.url });
+  } catch (err) { console.error(err); res.status(500).json({ error: 'Could not start checkout.' }); }
+});
+
+// Server-side blurred thumbnails for locked guest results: unblurred
+// signed URLs are never sent to locked guests.
+app.get('/api/orders/:id/results/:index/image', rateLimit(120, 60_000), async (req, res) => {
+  const order = await getOrder(req.params.id);
+  const idx = Number(req.params.index);
+  if (!order || !order.result_paths?.[idx]) return res.status(404).json({ error: 'Result not found.' });
+  const locked = isLockedGuest(order) && idx > 0;
+  if (order.guest && !validGuestToken(order.id, req.query.token)) return res.status(403).json({ error: 'Invalid guest access link.' });
+  if (!supabase) return res.status(503).json({ error: 'Storage not configured.' });
+  const { data, error } = await supabase.storage.from('results').download(order.result_paths[idx]);
+  if (error || !data) return res.status(404).json({ error: 'Result not found.' });
+  let buf = Buffer.from(await data.arrayBuffer());
+  if (locked) buf = await sharp(buf).resize(240).blur(18).jpeg({ quality: 60 }).toBuffer();
+  res.set({ 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, no-store' });
+  res.send(buf);
+});
+
 app.post('/api/orders/:id/retry', rateLimit(3, 60_000), async (req, res) => {
   const order = await getOrder(req.params.id);
   if (!order) return res.status(404).json({ error: 'Order not found.' });
@@ -844,10 +965,17 @@ app.get('/api/orders/:id', rateLimit(120, 60_000), async (req, res) => {
   } catch (err) { console.error('[poll]', err); }
 
   let results = [];
-  if (order.status === 'ready' && supabase && order.result_paths?.length) {
-    for (const p of order.result_paths) {
-      const { data } = await supabase.storage.from('results').createSignedUrl(p, 3600);
-      if (data?.signedUrl) results.push({ path: p, url: data.signedUrl });
+  if (order.status === 'ready' && order.result_paths?.length) {
+    const token = req.query.token || '';
+    if (isLockedGuest(order)) {
+      // Only our image endpoint: index 0 full, rest server-blurred.
+      results = order.result_paths.map((p, i) => ({ path: `result-${i + 1}`, locked: i > 0,
+        url: `/api/orders/${order.id}/results/${i}/image?token=${encodeURIComponent(token)}` }));
+    } else if (supabase) {
+      for (const p of order.result_paths) {
+        const { data } = await supabase.storage.from('results').createSignedUrl(p, 3600);
+        if (data?.signedUrl) results.push({ path: p, url: data.signedUrl, locked: false });
+      }
     }
   }
   res.json({
@@ -858,7 +986,7 @@ app.get('/api/orders/:id', rateLimit(120, 60_000), async (req, res) => {
       background: order.background,
       outfit: order.outfit,
       presentation: order.presentation || null, generation_mode: normalizeGenerationMode(order.generation_mode),
-      selfies_deleted: Boolean(order.selfies_deleted_at),
+      selfies_deleted: Boolean(order.selfies_deleted_at), guest: Boolean(order.guest), unlocked: Boolean(order.unlocked), locked: isLockedGuest(order),
       status: order.status,
       amount_cents: order.amount_cents,
       created_at: order.created_at,
@@ -886,15 +1014,18 @@ app.get('/api/my/orders', rateLimit(60, 60_000), requireAuth, async (req, res) =
     const out = [];
     for (const o of orders) {
       let results = [];
-      if (supabase && o.result_paths?.length) {
+      if (o.result_paths?.length && isLockedGuest(o)) {
+        results = o.result_paths.map((path, i) => ({ path: `result-${i + 1}`, locked: i > 0,
+          url: `/api/orders/${o.id}/results/${i}/image?token=${encodeURIComponent(guestToken(o.id))}` }));
+      } else if (supabase && o.result_paths?.length) {
         for (const path of o.result_paths) {
           const { data } = await supabase.storage.from('results').createSignedUrl(path, 3600);
-          if (data?.signedUrl) results.push({ path, url: data.signedUrl });
+          if (data?.signedUrl) results.push({ path, url: data.signedUrl, locked: false });
         }
       }
       out.push({ id: o.id, email: o.email, status: o.status, style: o.style,
         background: o.background, outfit: o.outfit, presentation: o.presentation || null, generation_mode: normalizeGenerationMode(o.generation_mode), amount_cents: o.amount_cents,
-        uploads: o.upload_paths?.length || 0, selfies_deleted: Boolean(o.selfies_deleted_at), results,
+        uploads: o.upload_paths?.length || 0, selfies_deleted: Boolean(o.selfies_deleted_at), guest: Boolean(o.guest), unlocked: Boolean(o.unlocked), locked: isLockedGuest(o), results,
         created_at: o.created_at, updated_at: o.updated_at });
     }
     res.json({ orders: out });
