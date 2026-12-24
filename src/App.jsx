@@ -531,28 +531,61 @@ function MyCreationsPage() {
           <a className="btn btn-primary btn-lg" href="/login?next=/my">Log in</a></>
         )}
         {user && error && <p className="error">{error}</p>}
-        {user && !error && orders === null && <p>Loading your creations…</p>}
+        {user && !error && orders === null && (
+          <div className="creations-loading" role="status" aria-busy="true" aria-live="polite">
+            <div className="spinner" aria-hidden="true" />
+            <p className="creations-loading-text">Loading your creations…</p>
+            <div className="loading-bar" aria-hidden="true"><span /></div>
+            {[0, 1, 2].map((i) => (
+              <div key={i} className="creation-card creation-skeleton" aria-hidden="true">
+                <div className="skeleton-thumb" />
+                <div className="skeleton-lines"><span /><span /><span /></div>
+              </div>
+            ))}
+          </div>
+        )}
         {user && orders?.length === 0 && (
           <><p>No creations yet.</p><a className="btn btn-primary btn-lg" href="/#start">Create my headshots</a></>
         )}
-        {orders?.map((o) => (
-          <section key={o.id} className="creation-card">
-            <p><span className={`badge badge-${o.status}`}>{o.status}</span>{' '}
-              <strong>{o.style}</strong> · {o.background} · {o.outfit}{o.presentation ? ` · ${o.presentation}` : ''}<br />
-              <span className="muted">{new Date(o.created_at).toLocaleString()} · {o.email}</span></p>
-            {o.results?.length > 0 ? (
-              <div className="gallery">
-                {o.results.map((r, i) => (
-                  <figure key={r.path}>
-                    <img src={r.url} alt={`Generated headshot ${i + 1}`} />
-                    <a className="btn btn-primary" href={r.url} download={`headshot-${i + 1}.png`}>Download</a>
-                  </figure>
-                ))}
+        {orders?.map((o) => {
+          const ready = o.status === 'ready' || o.results?.length > 0;
+          const failed = o.status === 'failed';
+          const label = ready ? 'Ready' : failed ? 'Failed'
+            : o.status === 'generating' ? 'Generating…'
+            : ['paid', 'queued_for_generation'].includes(o.status) ? 'Queued' : o.status;
+          const href = `/?order=${o.id}`;
+          return (
+          <article key={o.id} className="creation-card creation-row">
+            <a className="creation-thumb" href={href} aria-label={`Open ${o.style} creation`}>
+              {o.results?.[0]
+                ? <img src={o.results[0].url} alt="" loading="lazy" />
+                : <span className="creation-thumb-placeholder" aria-hidden="true">{failed ? '!' : '◌'}</span>}
+            </a>
+            <div className="creation-main">
+              <div className="creation-head">
+                <h2>{o.style} headshots</h2>
+                <span className={`badge badge-${o.status}`}>{label}</span>
               </div>
-            ) : <p className="muted">{STATUS_COPY[o.status] || o.status}</p>}
-            <p><a className="link" href={`/?order=${o.id}`}>Open status page →</a></p>
-          </section>
-        ))}
+              <p className="creation-meta">
+                {new Date(o.created_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })}
+                {' · '}{o.background} · {o.outfit}
+                {ready && o.results?.length ? ` · ${o.results.length} photos` : ''}
+              </p>
+              <p className="muted creation-note">
+                {ready ? 'Your headshots are ready to view and download.'
+                  : failed ? 'Something went wrong with this creation.'
+                  : 'Still generating — tap View status to follow along.'}
+              </p>
+            </div>
+            <div className="creation-actions">
+              <a className="btn btn-primary btn-lg" href={href}>
+                {ready ? 'View headshots' : failed ? 'View details' : 'View status'}
+              </a>
+              {failed && <a className="btn btn-ghost" href={`/support?order=${o.id}`}>Get help</a>}
+            </div>
+          </article>
+          );
+        })}
       </main>
     </div>
   );
