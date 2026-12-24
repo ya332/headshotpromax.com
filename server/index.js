@@ -841,10 +841,9 @@ async function triggerGenerationInner(order) {
   // Cloudflare (free FLUX edit, identity drift). Submit failures cascade.
   const attempts = [];
   const mode = normalizeGenerationMode(order.generation_mode);
-  // Face tower: Kaggle SDXL inpainting+face composite first, Cloudflare
-  // face-preserve edit fallback. Modal pipeline is LoRA-only, skip it.
-  // LoRA: Modal > Kaggle > Cloudflare as before.
-  if (mode !== 'face_tower' && modalReady) attempts.push(['modal', triggerModalGeneration]);
+  // Both modes: Modal (L4, LoRA identity training + face_tower
+  // inpainting) > Kaggle (free, queue-prone) > Cloudflare fallback.
+  if (modalReady) attempts.push(['modal', triggerModalGeneration]);
   // Kaggle goes through the serialization gate: held orders return
   // queued_for_generation here and must NOT cascade to Cloudflare.
   if (kaggleReady) attempts.push(['kaggle', enqueueOrPushKaggle]);

@@ -4,8 +4,9 @@ HeadshotProMax — Modal LoRA pipeline (DreamBooth-style, per customer).
 Flow:
   Render server POSTs to the `submit` web endpoint with short-lived signed
   selfie URLs + a callback URL. We spawn the GPU job and return immediately.
-  The GPU job (T4, 16 GB — no payment method needed) trains a small LoRA on the customer's selfies
-  (~900 steps, SDXL base), generates the headshot pack, POSTs the images
+  The GPU job (L4, 24 GB — payment method required on Modal) trains a small LoRA on the customer's selfies
+  (550 steps batch 2, SDXL base, identity loss) or runs face_tower
+  inpainting, generates the headshot pack, POSTs the images
   (base64 JPEG) to the Render callback, then deletes all training data.
   The LoRA itself is never persisted — it lives in the container tmp dir
   and dies with the container.
@@ -22,6 +23,8 @@ import io
 import os
 import re
 import shutil
+import subprocess
+import sys
 import tempfile
 import time
 
@@ -30,9 +33,11 @@ import modal
 APP_NAME = "headshotpromax"
 BASE_MODEL = os.environ.get("BASE_MODEL", "stabilityai/stable-diffusion-xl-base-1.0")
 TRIGGER = "sks"  # rare token bound to the customer's face during training
-TRAIN_STEPS = int(os.environ.get("TRAIN_STEPS", "900"))
+TRAIN_STEPS = int(os.environ.get("TRAIN_STEPS", "550"))  # batch 2 => 1100 samples (Kaggle recipe)
+TRAIN_BATCH = 2
+GEN_STEPS = 25
 LORA_RANK = 16
-RESOLUTION = 768  # training res; 1024 OOMs SDXL LoRA on a 16 GB T4
+RESOLUTION = 768  # training res
 IDENTITY_LAMBDA = float(os.environ.get("HPM_IDENTITY_LAMBDA", "1.0"))
 IDENTITY_T_MAX = 600
 
@@ -194,11 +199,10 @@ def submit(payload: dict, x_webhook_secret: str | None = None):
     selfie_urls = payload.get("selfie_urls") or []
     callback_url = payload.get("callback_url")
     if not order_id or len(selfie_urls) < 6 or not callback_url:
-        raise HTTPException(status_code=400, detail="order_id, >=3 selfie_urls, callback_url required")
-    # Modal pipeline is LoRA-only; face_tower runs on Kaggle/Cloudflare.
-    # Never silently run LoRA for a face_tower order.
-    if payload.get("generation_mode") not in (None, "lora"):
-        raise HTTPException(status_code=400, detail="face_tower not supported on Modal")
+        raise HTTPException(status_code=400, detail="order_id, >=6 selfie_urls, callback_url required")
+    mode = payload.get("generation_mode") or "lora"
+    if mode not in ("lora", "face_tower"):
+        raise HTTPException(status_code=400, detail="generation_mode must be lora or face_tower")
     call = train_and_generate.spawn(
         order_id=order_id,
         selfie_urls=selfie_urls[:12],
@@ -208,11 +212,12 @@ def submit(payload: dict, x_webhook_secret: str | None = None):
         presentation=payload.get("presentation"),
         pack_size=max(1, min(12, int(payload.get("pack_size", 8)))),
         callback_url=callback_url,
+        generation_mode=mode,
     )
     return {"accepted": True, "job_id": call.object_id, "order_id": order_id}
 
 
-def _download_selfies(urls, dest_dir):
+def _download_selfies(urls, dest_dir, square=True):
     import requests
     from PIL import Image, ImageOps
 
@@ -222,6 +227,11 @@ def _download_selfies(urls, dest_dir):
         r.raise_for_status()
         img = Image.open(io.BytesIO(r.content))
         img = ImageOps.exif_transpose(img).convert("RGB")
+        if not square:  # face_tower: keep original aspect for portrait canvas
+            p = os.path.join(dest_dir, f"selfie-{i}.jpg")
+            img.save(p, "JPEG", quality=92)
+            paths.append(p)
+            continue
         # Center-crop square, resize to training resolution.
         w, h = img.size
         side = min(w, h)
@@ -363,7 +373,8 @@ def _crop_resize_batch(images, boxes, size):
 def _train_lora(selfie_paths, out_dir, presentation=None):
     """DreamBooth LoRA on SDXL UNet. Latents + text embeddings are cached
     up front, so each step is just UNet forward/backward (batch 1,
-    gradient checkpointing) — fits a 16 GB T4."""
+    gradient checkpointing) — fp32 master UNet + fp16 autocast on L4 24GB.
+    Pure-fp16 training NaN'd on Kaggle 2026-12-24; never regress that."""
     import torch
     import torch.nn.functional as F
     from diffusers import AutoencoderKL, DDPMScheduler, StableDiffusionXLPipeline
@@ -371,7 +382,7 @@ def _train_lora(selfie_paths, out_dir, presentation=None):
     from PIL import Image
 
     device = "cuda"
-    dtype = torch.float16  # T4 (Turing) has no bf16; fp16 only
+    dtype = torch.float16  # autocast compute dtype; UNet master weights fp32
     # Stock SDXL VAE overflows in fp16 (NaN latents / black images);
     # the fp16-fix VAE is the standard drop-in replacement.
     vae = AutoencoderKL.from_pretrained(
@@ -428,7 +439,7 @@ def _train_lora(selfie_paths, out_dir, presentation=None):
         vae = None
     torch.cuda.empty_cache()
 
-    unet.to(device, dtype=dtype)
+    unet.to(device).to(torch.float32)  # fp32 master; pure fp16 NaNs
     unet.requires_grad_(False)
     _cfg = LoraConfig(r=LORA_RANK, lora_alpha=LORA_RANK,
                       init_lora_weights="gaussian",
@@ -440,36 +451,44 @@ def _train_lora(selfie_paths, out_dir, presentation=None):
     _train_adapter = ADAPTER_NAME if ADAPTER_NAME in getattr(unet, "peft_config", {}) else "default"
     unet.enable_gradient_checkpointing()
     params = [p for p in unet.parameters() if p.requires_grad]
-    opt = torch.optim.AdamW(params, lr=1e-4, betas=(0.9, 0.999), weight_decay=1e-2)
+    opt = torch.optim.AdamW(params, lr=1.5e-4,  # batch 2
+                              betas=(0.9, 0.999), weight_decay=1e-2)
     scheduler = DDPMScheduler.from_pretrained(BASE_MODEL, subfolder="scheduler")
     time_ids = torch.tensor([[RESOLUTION, RESOLUTION, 0, 0, RESOLUTION, RESOLUTION]],
                              device=device, dtype=dtype)
     n = latents.shape[0]
+    embeds_b = prompt_embeds.repeat(TRAIN_BATCH, 1, 1)
+    pooled_b = pooled.repeat(TRAIN_BATCH, 1)
+    time_ids_b = time_ids.repeat(TRAIN_BATCH, 1)
     alphas_cumprod = scheduler.alphas_cumprod.to(device).float()
     id_cos_history = []
     unet.train()
     for step in range(TRAIN_STEPS):
-        idx = torch.randint(0, n, (1,), device=device)
+        idx = torch.randint(0, n, (TRAIN_BATCH,), device=device)
         clean = latents[idx]
         noise = torch.randn_like(clean)
-        t = torch.randint(0, scheduler.config.num_train_timesteps, (1,), device=device).long()
+        t = torch.randint(0, scheduler.config.num_train_timesteps, (TRAIN_BATCH,), device=device).long()
         noisy = scheduler.add_noise(clean.float(), noise.float(), t).to(dtype)
-        pred = unet(noisy, t, prompt_embeds,
-                    added_cond_kwargs={"text_embeds": pooled, "time_ids": time_ids}).sample
+        with torch.autocast("cuda", dtype=torch.float16):
+            pred = unet(noisy, t, embeds_b.float(),
+                        added_cond_kwargs={"text_embeds": pooled_b.float(),
+                                           "time_ids": time_ids_b.float()}).sample
         diff_loss = F.mse_loss(pred.float(), noise.float())
         loss = diff_loss
         id_loss_val = cos_val = None
-        if id_embed is not None and int(t[0]) <= IDENTITY_T_MAX:
-            ab = alphas_cumprod[t].view(-1, 1, 1, 1)
-            x0_hat = ((noisy.float() - torch.sqrt(1 - ab) * pred.float())
+        if id_embed is not None and bool((t <= IDENTITY_T_MAX).any()):
+            mask = t <= IDENTITY_T_MAX
+            ab = alphas_cumprod[t[mask]].view(-1, 1, 1, 1)
+            x0_hat = ((noisy.float()[mask] - torch.sqrt(1 - ab) * pred.float()[mask])
                       / torch.sqrt(ab)).clamp(-1.5, 1.5)
             with torch.autocast("cuda", dtype=torch.float16):
                 decoded = vae.decode(
                     (x0_hat / vae.config.scaling_factor).to(id_device, dtype=dtype)
                 ).sample.float()
-                crops = _crop_resize_batch(decoded, [face_boxes[int(idx[0])]], id_size)
+                boxes = [face_boxes[int(i)] for i in idx[mask].tolist()]
+                crops = _crop_resize_batch(decoded, boxes, id_size)
                 emb = id_embed(crops.to(id_device))
-            cos = (emb * ref_embeds[idx.to(id_device)]).sum(dim=-1)
+            cos = (emb * ref_embeds[idx[mask].to(id_device)]).sum(dim=-1)
             id_loss = (1 - cos).mean()
             loss = diff_loss + IDENTITY_LAMBDA * id_loss
             id_loss_val, cos_val = id_loss.item(), cos.mean().item()
@@ -532,12 +551,93 @@ def _generate(lora_dir, style, background, outfit, pack_size, presentation=None)
             "natural skin texture, sharp focus, 85mm portrait lens"
         )
         img = pipe(prompt, negative_prompt=NEGATIVE + _negative_for(presentation), width=768, height=1024,
-                   num_inference_steps=30, guidance_scale=6.0,
+                   num_inference_steps=GEN_STEPS, guidance_scale=6.0,
                    generator=torch.Generator("cuda").manual_seed(1000 + i)).images[0]
         buf = io.BytesIO()
         img.save(buf, "JPEG", quality=92)
         images_b64.append(base64.b64encode(buf.getvalue()).decode())
         print(f"[generate] {i + 1}/{pack_size}", flush=True)
+    return images_b64
+
+
+
+# ---------- Face + Head tower (no training, ported from Kaggle kernel) ----------
+def _head_ellipse(img):
+    W, H = img.size
+    box = _detect_face_box(img)
+    if box:
+        x, y, w, h = box
+        cx, cy = x + w / 2, y + h / 2
+        x0, x1 = cx - w * 0.85, cx + w * 0.85
+        y0, y1 = cy - h * 0.95, cy + h * 0.85
+    else:
+        x0, x1, y0, y1 = W * 0.22, W * 0.78, H * 0.04, H * 0.52
+    return (max(0, x0), max(0, y0), min(W, x1), min(H, y1))
+
+
+def _portrait_canvas(img, width=768, height=1024):
+    from PIL import Image
+    img = img.convert("RGB")
+    scale = max(width / img.width, height / img.height)
+    img = img.resize((round(img.width * scale), round(img.height * scale)),
+                     Image.LANCZOS)
+    left = (img.width - width) // 2
+    top = max(0, min(img.height - height, round((img.height - height) * 0.25)))
+    return img.crop((left, top, left + width, top + height))
+
+
+def _generate_face_tower(selfie_paths, style, background, outfit, pack_size,
+                         presentation=None):
+    """SDXL inpainting regenerates outfit/background only (clean studio
+    backdrop, never the selfie room); original head composited back."""
+    import torch
+    from diffusers import AutoencoderKL, StableDiffusionXLInpaintPipeline
+    from PIL import Image, ImageDraw, ImageFilter
+
+    vae = AutoencoderKL.from_pretrained(
+        "madebyollin/sdxl-vae-fp16-fix", torch_dtype=torch.float16)
+    pipe = StableDiffusionXLInpaintPipeline.from_pretrained(
+        BASE_MODEL, vae=vae, torch_dtype=torch.float16, variant="fp16",
+        use_safetensors=True).to("cuda")
+    studio = ["warm beige", "studio gray", "soft white"]
+    backgrounds = [background if background in studio else "warm beige"] + \
+        [b for b in studio if b != background]
+    subject = _subject_for(presentation)
+    images_b64 = []
+    for i in range(pack_size):
+        src = _portrait_canvas(Image.open(selfie_paths[i % len(selfie_paths)]))
+        head = _head_ellipse(src)
+        mask = Image.new("L", src.size, 255)
+        ImageDraw.Draw(mask).ellipse(head, fill=0)
+        mask = mask.filter(ImageFilter.GaussianBlur(6))
+        bg = BG_PROMPT[backgrounds[i % len(backgrounds)]]
+        prompt = (
+            f"{STYLE_PROMPT.get(style, STYLE_PROMPT['corporate'])} of the same {subject}, "
+            f"same gender presentation, wearing a {outfit}, {bg}, "
+            "clean seamless studio background, plain backdrop, "
+            "head and shoulders, soft studio lighting, photorealistic, "
+            "natural skin texture, sharp focus, 85mm portrait lens")
+        out = pipe(prompt=prompt,
+                   negative_prompt=(NEGATIVE + _negative_for(presentation) +
+                                    ", room, interior, bedroom, living room, "
+                                    "furniture, sofa, bed, door, window, "
+                                    "wall decor, cluttered background, "
+                                    "home background, selfie background"),
+                   image=src, mask_image=mask, width=768, height=1024,
+                   strength=1.0, guidance_scale=7.5,
+                   num_inference_steps=GEN_STEPS,
+                   generator=torch.Generator("cuda").manual_seed(2000 + i)).images[0]
+        hx0, hy0, hx1, hy1 = head
+        mx, my = (hx1 - hx0) * 0.04, (hy1 - hy0) * 0.03
+        alpha = Image.new("L", src.size, 0)
+        ImageDraw.Draw(alpha).ellipse(
+            (hx0 + mx, hy0 + my, hx1 - mx, hy1 - my), fill=255)
+        alpha = alpha.filter(ImageFilter.GaussianBlur(8))
+        out = Image.composite(src, out.convert("RGB"), alpha)
+        buf = io.BytesIO()
+        out.save(buf, "JPEG", quality=92)
+        images_b64.append(base64.b64encode(buf.getvalue()).decode())
+        print(f"[face_tower] {i + 1}/{pack_size}", flush=True)
     return images_b64
 
 
@@ -561,7 +661,12 @@ def _callback(callback_url, payload):
 
 @app.function(
     image=image,
-    gpu="T4",  # 16 GB; L4 requires a payment method on Modal, T4 does not
+    gpu="L4",  # 24 GB, ~$0.74/hr Dec 2026; payment method required.
+    # L4 (not T4): fp32-master UNet + identity VAE/FaceNet on one GPU,
+    # batch 2, faster. A10 ~$0.99/hr is the fallback if L4 capacity lags.
+    cpu=2.0,
+    memory=8192,
+    max_containers=3,  # cost cap; orders beyond this queue on Modal
     secrets=[secret],
     volumes={"/cache": hf_cache},
     timeout=3600,
@@ -571,11 +676,16 @@ def train_and_generate(order_id, selfie_urls, style, background, outfit, pack_si
     work = tempfile.mkdtemp(prefix=f"hpm-{order_id}-")
     started = time.time()
     try:
-        selfie_paths = _download_selfies(selfie_urls, work)
-        print(f"[job] order={order_id} selfies={len(selfie_paths)}", flush=True)
-        lora_dir = os.path.join(work, "lora")
-        _train_lora(selfie_paths, lora_dir, presentation)
-        images = _generate(lora_dir, style, background, outfit, pack_size, presentation)
+        mode = generation_mode if generation_mode in ("lora", "face_tower") else "lora"
+        selfie_paths = _download_selfies(selfie_urls, work, square=(mode == "lora"))
+        print(f"[job] order={order_id} mode={mode} selfies={len(selfie_paths)}", flush=True)
+        if mode == "face_tower":
+            images = _generate_face_tower(selfie_paths, style, background,
+                                          outfit, pack_size, presentation)
+        else:
+            lora_dir = os.path.join(work, "lora")
+            _train_lora(selfie_paths, lora_dir, presentation)
+            images = _generate(lora_dir, style, background, outfit, pack_size, presentation)
         ok = _callback(callback_url, {
             "order_id": order_id, "status": "ready", "images_b64": images,
             "provider": "modal", "elapsed_seconds": round(time.time() - started),

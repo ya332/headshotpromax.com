@@ -6,16 +6,21 @@ HeadshotPro uses: train a small adapter on the customer's selfies
 This is what makes the face actually match; prompt-only editing
 (Cloudflare FLUX klein fallback) drifts.
 
-- GPU: **T4 (16 GB)** — L4 requires a payment method on Modal; T4 runs
-  on the no-card tier. SDXL LoRA fits at 768px training res, fp16
-  (T4 has no bf16), batch 1, gradient checkpointing, cached latents,
-  fp16-fix VAE. ~$0.59/GPU-hour (Modal rate card, Dec 2026).
-- Estimated runtime per order: ~25–45 min (T4 is slower than L4;
-  train 900 steps at 768px, generate 8 × 30 steps at 768×1024,
-  plus cold start / first-run weight download).
-- Estimated cost per order: **~$0.30–0.50**. Without a payment method
-  only **$1/month** of the $30 Starter credits is unlocked (~2 orders);
-  adding a card unlocks the full $30/month (~60–100 orders free).
+- GPU: **L4 (24 GB)** — requires a payment method on Modal (any GPU
+  does, verified 2026-12-22/24; user chose to add one 2026-12-24).
+  SDXL LoRA at 768px, fp32 master UNet + fp16 autocast (pure fp16
+  training NaN'd), batch 2, 550 steps, identity-embedding loss
+  (FaceNet, lambda 1.0), gradient checkpointing, cached latents,
+  fp16-fix VAE. Face tower mode: SDXL inpainting, no training.
+  L4 ~$0.74/GPU-hour + CPU/RAM (Modal rate card, Dec 2026);
+  T4 ~$0.54/hr (16 GB, tight), A10 ~$0.99/hr (24 GB, faster).
+- Estimated runtime per order (estimate, untested on Modal):
+  LoRA ~12–25 min, face tower ~3–8 min, plus cold start /
+  first-run weight download.
+- Estimated cost per order (estimate): **LoRA ~$0.20–0.40,
+  face tower ~$0.05–0.15** incl. CPU/RAM + 60s scaledown.
+  $30/month Starter credits (full amount once card added) covers
+  roughly 75–150 LoRA orders/month before any charge.
 - Base model: `stabilityai/stable-diffusion-xl-base-1.0`,
   CreativeML Open RAIL++-M license — commercial use allowed; the
   Attachment A use restrictions must be passed on to users in the
@@ -60,17 +65,17 @@ Set on the `headshotpromax` Render service, then redeploy/restart:
 With both required vars set, generation uses Modal; the order stays
 `generating` until Modal POSTs results to `APP_URL/api/modal/callback`
 (secret-verified). If the Modal submit call itself fails, the server
-falls back to Cloudflare automatically. With the vars unset, nothing
+cascades to Kaggle, then Cloudflare. With the vars unset, nothing
 changes — Cloudflare free generation keeps working.
 
 `APP_URL` must be the public Render URL so Modal can reach the callback.
 
 ## Tuning
 
-- `TRAIN_STEPS` (Modal env / app.py default 900): more steps = stronger
-  identity, more cost. 700–1200 is the sane range for 6–12 selfies.
+- `TRAIN_STEPS` (Modal env / app.py default 550, batch 2): more steps
+  = stronger identity, more cost.
   More/better selfies (10–15, varied angles) help more than steps.
-- LoRA rank 16, lr 1e-4, adapter weight 0.9 at generation.
+- LoRA rank 16, lr 1.5e-4, adapter weight 1.0 at generation.
 
 ## Privacy
 
