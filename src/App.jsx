@@ -747,17 +747,26 @@ function MyCreationsPage() {
   const { t } = useI18n();
   const { session, user, authLoading, authError, supabase } = useAuth();
   const [orders, setOrders] = useState(null);
+  const [adminView, setAdminView] = useState(false);
   const [error, setError] = useState('');
+  // Pending creations (created/checkout/paid/queued/generating) show
+  // immediately and auto-refresh every 10s until they settle.
+  const PENDING = ['created', 'checkout_started', 'paid', 'queued_for_generation', 'generating'];
+  const hasPending = orders?.some((o) => PENDING.includes(o.status));
   useEffect(() => {
     if (!session) return;
-    (async () => {
+    let live = true;
+    const load = async () => {
       try {
         const res = await fetch('/api/my/orders', { headers: await authHeaders(session) });
         const json = await res.json();
         if (!res.ok) throw new Error(json.error || 'Could not load your creations.');
-        setOrders(json.orders);
-      } catch (err) { setError(err.message); }
-    })();
+        if (live) { setOrders(json.orders); setAdminView(Boolean(json.admin_view)); setError(''); }
+      } catch (err) { if (live) setError(err.message); }
+    };
+    load();
+    const timer = setInterval(() => { if (!document.hidden) load(); }, 10000);
+    return () => { live = false; clearInterval(timer); };
   }, [session?.access_token]);
   return (
     <div className="status-page">
@@ -769,6 +778,8 @@ function MyCreationsPage() {
           <a className="btn btn-primary" href="/#start">{t('createNew')}</a>
         </div>
         <p className="muted">{t('myNote')}</p>
+        {adminView && <p className="notice-note">{t('adminAllOrders')}</p>}
+        {hasPending && <Loading compact label={t('autoRefreshing')} />}
         {authLoading && <Loading compact label={t('loading')} />}
         {!authLoading && authError && !user && <p className="notice-note">{t('loginUnavailable')}</p>}
         {!authLoading && !authError && !user && (
@@ -793,9 +804,12 @@ function MyCreationsPage() {
         {orders?.map((o) => {
           const ready = o.status === 'ready' || o.results?.length > 0;
           const failed = o.status === 'failed';
+          const pending = PENDING.includes(o.status) && !ready;
           const label = ready ? t('ready') : failed ? t('failed')
             : o.status === 'generating' ? t('generatingBadge')
-            : ['paid', 'queued_for_generation'].includes(o.status) ? t('queued') : o.status;
+            : ['paid', 'queued_for_generation'].includes(o.status) ? t('queued')
+            : pending ? t('pending') : o.status;
+          const modeLabel = o.generation_mode === 'face_tower' ? t('faceTower') : t('lora');
           const href = `/?order=${o.id}`;
           return (
           <article key={o.id} className="creation-card creation-row">
@@ -804,18 +818,23 @@ function MyCreationsPage() {
                 ? <CachedImg cacheKey={resultCacheKey(o.id, 0, o.results[0].locked)} src={o.results[0].url}
                     headers={session?.access_token ? { Authorization: `Bearer ${session.access_token}` } : {}}
                     alt="" loading="lazy" />
-                : <span className="creation-thumb-placeholder" aria-hidden="true">{failed ? '!' : '◌'}</span>}
+                : pending
+                  ? <span className="creation-thumb-placeholder" aria-hidden="true"><span className="spinner creation-spinner" /></span>
+                  : <span className="creation-thumb-placeholder" aria-hidden="true">{failed ? '!' : '◌'}</span>}
             </a>
             <div className="creation-main">
               <div className="creation-head">
                 <h2>{o.style} {t('headshotsSuffix')}</h2>
                 <span className={`badge badge-${o.status}`}>{label}</span>
+                <span className="badge badge-mode">{modeLabel}</span>
               </div>
               <p className="creation-meta">
                 {new Date(o.created_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })}
                 {' · '}{o.background} · {o.outfit}
                 {ready && o.results?.length ? ` · ${t('photosCount',{n:o.results.length})}` : ''}
+                {adminView && o.email ? ` · ${o.email}` : ''}
               </p>
+              {pending && <Loading compact label={label} />}
               <p className="muted creation-note">
                 {ready ? t('readyNote') : failed ? t('failedNote') : t('generatingNote')}
               </p>

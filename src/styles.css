@@ -484,3 +484,8 @@ input:disabled { opacity: .65; }
 .compare-us{font-weight:700}
 .compare-note{font-size:.85rem;line-height:1.55;margin:1rem 0 0}
 @media (max-width:640px){.compare-head,.compare-row{grid-template-columns:1fr;gap:.3rem}.compare-head span:first-child{display:none}}
+.badge-mode{background:rgba(124,58,237,.16);color:#c4b5fd}
+.badge-created,.badge-checkout_started{background:rgba(251,191,36,.14);color:#fcd34d}
+.creation-spinner{width:34px;height:34px;margin:0;border-width:4px}
+.creation-main .app-loading{align-items:flex-start;text-align:left}
+.creation-main .app-loading .loading-bar{margin:0 0 .5rem;width:100%;max-width:320px}

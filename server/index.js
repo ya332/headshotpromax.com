@@ -1012,15 +1012,20 @@ app.get('/api/orders/:id', rateLimit(120, 60_000), async (req, res) => {
 // ---------- My creations (own orders only) ----------
 app.get('/api/my/orders', rateLimit(60, 60_000), requireAuth, async (req, res) => {
   try {
+    // All statuses (created/paid/queued/generating/ready/failed) are returned
+    // so pending creations show immediately. Admin sees every order (incl.
+    // guest/test orders created under another email or no user_id, which
+    // otherwise never appear in admin My creations); others see only their own.
+    const isAdmin = (req.user.email || '').trim().toLowerCase() === ADMIN_EMAIL;
     let orders = [];
     if (supabase) {
-      const { data, error } = await supabase.from('orders').select('*')
-        .or(`user_id.eq.${req.user.id},email.eq.${req.user.email}`)
-        .order('created_at', { ascending: false }).limit(100);
+      let query = supabase.from('orders').select('*');
+      if (!isAdmin) query = query.or(`user_id.eq.${req.user.id},email.eq.${req.user.email}`);
+      const { data, error } = await query.order('created_at', { ascending: false }).limit(100);
       if (error) throw error;
       orders = (data || []).map(hydrateOrder);
     } else {
-      orders = [...demoOrders.values()].filter((o) => o.user_id === req.user.id || o.email === req.user.email)
+      orders = [...demoOrders.values()].filter((o) => isAdmin || o.user_id === req.user.id || o.email === req.user.email)
         .sort((a,b)=>String(b.created_at).localeCompare(String(a.created_at)));
     }
     const out = [];
@@ -1036,7 +1041,7 @@ app.get('/api/my/orders', rateLimit(60, 60_000), requireAuth, async (req, res) =
         uploads: o.upload_paths?.length || 0, selfies_deleted: Boolean(o.selfies_deleted_at), guest: Boolean(o.guest), unlocked: Boolean(o.unlocked), locked: isLockedGuest(o), results,
         created_at: o.created_at, updated_at: o.updated_at });
     }
-    res.json({ orders: out });
+    res.json({ orders: out, admin_view: isAdmin });
   } catch (err) {
     console.error('[my/orders]', err.code || '', err.message);
     res.status(500).json({ error: 'Could not load your creations.' });
